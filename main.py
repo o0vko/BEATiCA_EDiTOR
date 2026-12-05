@@ -17,7 +17,6 @@ from PySide6.QtWidgets import (
     QFrame,
     QGridLayout,
     QHBoxLayout,
-    QLabel,
     QMainWindow,
     QMenu,
     QMessageBox,
@@ -207,13 +206,15 @@ class MainWindow(QMainWindow):
             lambda v: self.onViewToggled(self.chartScrollArea, v)
         )
         viewMenu.addAction(self.chartToggle)
-        self.frontToggle = QAction("正面図", self)
-        self.frontToggle.setCheckable(True)
-        self.frontToggle.setChecked(True)
-        self.frontToggle.toggled.connect(
-            lambda v: self.onViewToggled(self.frontViewScrollArea, v)
-        )
-        viewMenu.addAction(self.frontToggle)
+        # 正面図はモバイル（タブ無し）では不要なので表示メニューに含めない
+        if self.uiType != "mobile":
+            self.frontToggle = QAction("正面図", self)
+            self.frontToggle.setCheckable(True)
+            self.frontToggle.setChecked(True)
+            self.frontToggle.toggled.connect(
+                lambda v: self.onViewToggled(self.frontViewScrollArea, v)
+            )
+            viewMenu.addAction(self.frontToggle)
         self.detailsToggle = QAction("詳細", self)
         self.detailsToggle.setCheckable(True)
         self.detailsToggle.setChecked(True)
@@ -234,6 +235,7 @@ class MainWindow(QMainWindow):
         dialog = SettingsDialog(self.player, self)
         dialog.autosaveIntervalChanged.connect(self.onAutosaveIntervalChanged)
         dialog.iconSizeChanged.connect(lambda _key: self.applyIconSize())
+        dialog.toolbarPosChanged.connect(self.onToolbarPosChanged)
         dialog.exec()
 
     def onAutosaveIntervalChanged(self, seconds: int):
@@ -308,15 +310,31 @@ class MainWindow(QMainWindow):
             if local:
                 path = local
 
-        # 既にローカル実ファイルとして読めるならそのまま
-        if Path(path).is_file():
-            return path
+        data_dir = writableDataDir()
+
+        # 既にローカル実ファイルとして読めるならそのまま。
+        # ただし iOS のドキュメントピッカーが返すセキュリティスコープ付きURLは
+        # ダイアログ終了後にアクセス権が失効するため、アプリのデータフォルダ
+        # （imports/ 等）に実体をコピーしないと後から読めない（波形も出ない）。
+        # そのため iOS では「既にアプリ内」の場合のみ shortcuts を許可する。
+        try:
+            candidate = Path(path)
+            if candidate.is_file():
+                if not IS_IOS:
+                    return path
+                # アプリの書き込み可能ディレクトリ配下ならそのまま
+                resolved = candidate.resolve()
+                base = data_dir.resolve()
+                if resolved == base or base in resolved.parents:
+                    return path
+        except OSError:
+            pass
 
         src = QFile(path)
         if not src.open(QFile.OpenModeFlag.ReadOnly):
             return path  # 開けなければ呼び出し側のエラー処理に任せる
 
-        import_dir = writableDataDir() / "imports"
+        import_dir = data_dir / "imports"
         import_dir.mkdir(parents=True, exist_ok=True)
         name = QFileInfo(path).fileName() or "import.bin"
         stamp = datetime.now().strftime("%Y%m%d_%H%M%S")
@@ -468,11 +486,31 @@ class MainWindow(QMainWindow):
         )
 
     def _addToolBar(self, bar):
-        """スマホ版は下部、PC版は既定（上部）にツールバーを追加。"""
-        if getattr(self, "uiType", "pc") == "mobile":
-            self.addToolBar(Qt.ToolBarArea.BottomToolBarArea, bar)
-        else:
-            self.addToolBar(bar)
+        """ツールバーを設定位置（上/下）に追加する。
+
+        既定は下部（スマホ向け）。設定 ``ui/toolbarPos`` が ``top`` なら上部。
+        """
+        area = self._toolbarArea()
+        self.addToolBar(area, bar)
+
+    def _toolbarArea(self) -> Qt.ToolBarArea:
+        pos = str(QSettings("BEATiCA", "EDiTOR").value("ui/toolbarPos", "top"))
+        # 既定は上。"bottom" のときのみ下。
+        if pos == "bottom":
+            return Qt.ToolBarArea.BottomToolBarArea
+        return Qt.ToolBarArea.TopToolBarArea
+
+    def onToolbarPosChanged(self, key: str):
+        """ツールバーの上下を即時反映する。"""
+        area = (
+            Qt.ToolBarArea.BottomToolBarArea
+            if key == "bottom"
+            else Qt.ToolBarArea.TopToolBarArea
+        )
+        for name in ("toolbar", "touchBar", "playbackBar"):
+            bar = getattr(self, name, None)
+            if bar is not None:
+                self.addToolBar(area, bar)
 
     def setupToolbar(self):
         toolbar = QToolBar("メインツールバー", self)
@@ -891,13 +929,14 @@ class MainWindow(QMainWindow):
         self.setCentralWidget(horizontalSplitter)
 
     def _arrangeMobile(self):
-        """スマホ版レイアウト（複数タイムラインのタブ＋詳細オーバーレイ）。"""
-        # タイムライン（チャート）タブ＋正面図タブ
+        """スマホ版レイアウト（複数タイムライン＋正面図＋詳細のタブ）。"""
+        # タイムライン（チャート）タブ＋正面図タブ＋詳細タブ
         self.mobileTabs = QTabWidget()
         for i, scrollArea in enumerate(self.chartScrollAreas):
             title = "チャート" if i == 0 else f"タイムライン {i + 1}"
             self.mobileTabs.addTab(scrollArea, title)
         self.mobileTabs.addTab(self.frontViewScrollArea, "正面図")
+        self.mobileTabs.addTab(self.detailsView, "詳細")
         self.mobileTabs.currentChanged.connect(self._onMobileTabChanged)
 
         # タブ一覧グリッド（Chrome風）＋タイムライン追加ボタン
@@ -920,26 +959,6 @@ class MainWindow(QMainWindow):
         root_layout.setContentsMargins(0, 0, 0, 0)
         root_layout.addWidget(self.mobileTabs)
         self.setCentralWidget(root)
-
-        # 詳細オーバーレイ（選択で自動表示・Xで閉じる）
-        self.detailsOverlay = QFrame(root)
-        self.detailsOverlay.setStyleSheet("QFrame { background-color: #2b2b2b; }")
-        overlay_layout = QVBoxLayout(self.detailsOverlay)
-        overlay_layout.setContentsMargins(0, 0, 0, 0)
-        overlay_layout.setSpacing(0)
-
-        header = QHBoxLayout()
-        header.setContentsMargins(8, 4, 8, 4)
-        header.addWidget(QLabel("詳細"))
-        header.addStretch()
-        closeButton = QPushButton("×")
-        closeButton.setFixedSize(32, 28)
-        closeButton.clicked.connect(self._closeDetailsOverlay)
-        header.addWidget(closeButton)
-        overlay_layout.addLayout(header)
-
-        overlay_layout.addWidget(self.detailsView)
-        self.detailsOverlay.hide()
 
         # 選択中のフローティングアクション（スマホ・下部中央）
         self.floatingActions = QFrame(root)
@@ -984,26 +1003,10 @@ class MainWindow(QMainWindow):
             elif not self.editing.selectedNotes:
                 floating.hide()
 
-    def _closeDetailsOverlay(self):
-        overlay = getattr(self, "detailsOverlay", None)
-        if overlay is not None:
-            overlay.hide()
-
     def _onNoteSelectionChangedForOverlay(self):
-        """スマホ版: ノーツ選択で詳細オーバーレイを自動表示（選択解除で非表示）。"""
+        """スマホ版: ノーツ選択でフローティングアクションを表示（選択解除で非表示）。"""
         if getattr(self, "uiType", "pc") != "mobile":
             return
-        overlay = getattr(self, "detailsOverlay", None)
-        if overlay is None:
-            return
-        if self.editing.selectedNotes:
-            width = int(self.width() * 0.7)
-            overlay.setGeometry(self.width() - width, 0, width, self.height())
-            overlay.show()
-            overlay.raise_()
-        else:
-            overlay.hide()
-
         # フローティングアクションの表示切替
         floating = getattr(self, "floatingActions", None)
         if floating is not None:
@@ -1074,12 +1077,6 @@ class MainWindow(QMainWindow):
     def resizeEvent(self, event):
         super().resizeEvent(event)
         self.chartAreaCanvas.syncWidth()
-        # スマホ版の詳細オーバーレイを中央の右70%に配置
-        overlay = getattr(self, "detailsOverlay", None)
-        if overlay is not None and overlay.isVisible():
-            width = int(self.width() * 0.7)
-            overlay.setGeometry(self.width() - width, 0, width, self.height())
-            overlay.raise_()
         self._positionFloatingActions()
 
     def keyPressEvent(self, event: QKeyEvent):

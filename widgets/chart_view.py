@@ -566,6 +566,12 @@ class ChartViewWidget(QWidget):
         if url.isEmpty() or not url.isLocalFile():
             return
 
+        local = url.toLocalFile()
+        # WAV は QAudioDecoder がプラットフォームによって失敗する（特に iOS）ため、
+        # 手動デコードを優先する。これで確実に波形が出る。
+        if local.lower().endswith(".wav") and self._decodeWavWaveform(local):
+            return
+
         decoder = QtMultimedia.QAudioDecoder(self)
         decoder.bufferReady.connect(self.onWaveformBuffer)
         decoder.finished.connect(self.onWaveformFinished)
@@ -574,6 +580,68 @@ class ChartViewWidget(QWidget):
 
         decoder.setSource(url)
         decoder.start()
+
+    def _decodeWavWaveform(self, path: str) -> bool:
+        """WAV を Python 標準ライブラリで手動デコードして波形ピーグを埋める。
+
+        QAudioDecoder が使えない環境（iOS 等）でも波形を表示するための
+        フォールバック。成功したら True、WAV として読めなければ False。
+        """
+        import wave
+
+        try:
+            with wave.open(path, "rb") as wf:
+                channels = wf.getnchannels()
+                sampwidth = wf.getsampwidth()
+                framerate = wf.getframerate()
+                frames = wf.readframes(wf.getnframes())
+        except (wave.Error, OSError, EOFError):
+            return False
+
+        if framerate <= 0 or not frames:
+            return False
+
+        if sampwidth == 1:
+            typecode, scale, bias = "B", 1 / 128, 128.0
+        elif sampwidth == 2:
+            typecode, scale, bias = "h", 1 / 32768, 0.0
+        elif sampwidth == 4:
+            typecode, scale, bias = "i", 1 / 2147483648, 0.0
+        else:
+            return False
+
+        samples = array(typecode)
+        try:
+            samples.frombytes(frames)
+        except ValueError:
+            return False
+
+        channels = max(1, channels)
+        frames_per_bucket = max(1, round(framerate * Const.WAVEFORM_BUCKET_SECONDS))
+        samples_per_bucket = frames_per_bucket * channels
+        bucket_count = len(samples) // samples_per_bucket
+
+        peaks = array("f")
+        max_peak = 0.0
+        for i in range(bucket_count):
+            chunk = samples[i * samples_per_bucket : (i + 1) * samples_per_bucket]
+            low = min(chunk)
+            high = max(chunk)
+            if bias:
+                peak = max(abs(low - bias), abs(high - bias)) * scale
+            else:
+                peak = max(abs(low), abs(high)) * scale
+            peak = min(peak, 1.0)
+            peaks.append(peak)
+            max_peak = max(max_peak, peak)
+
+        self.waveformPeaks = peaks
+        self.waveformMaxPeak = max_peak
+        if max_peak > 0:
+            self.waveformGain = min(1.0 / max_peak, 8.0)
+        self.waveformRedrawClock.restart()
+        self.update()
+        return True
 
     def stopWaveformDecode(self):
         if self.audioDecoder is None:

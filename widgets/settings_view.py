@@ -24,6 +24,7 @@ class SettingsDialog(QDialog):
 
     autosaveIntervalChanged = Signal(int)
     iconSizeChanged = Signal(str)
+    toolbarPosChanged = Signal(str)
 
     def __init__(self, audio: AudioEngine, parent=None):
         super().__init__(parent)
@@ -96,6 +97,19 @@ class SettingsDialog(QDialog):
             self.uiTypeCombo.setCurrentIndex(uiTypeIndex)
         form.addRow(QLabel("UIタイプ (次回起動から)"), self.uiTypeCombo)
 
+        # ツールバーの位置（上/下）。即時反映。既定は上。
+        self.toolbarPosCombo = QComboBox()
+        self.toolbarPosCombo.addItem("上 (デフォルト)", "top")
+        self.toolbarPosCombo.addItem("下", "bottom")
+        currentToolbarPos = str(
+            QSettings(SETTINGS_ORG, SETTINGS_APP).value("ui/toolbarPos", "top")
+        )
+        toolbarPosIndex = self.toolbarPosCombo.findData(currentToolbarPos)
+        if toolbarPosIndex >= 0:
+            self.toolbarPosCombo.setCurrentIndex(toolbarPosIndex)
+        self.toolbarPosCombo.activated.connect(self.onToolbarPosChanged)
+        form.addRow(QLabel("ツールバー位置"), self.toolbarPosCombo)
+
         layout.addLayout(form)
 
         buttons = QDialogButtonBox(
@@ -116,6 +130,11 @@ class SettingsDialog(QDialog):
         key = self.iconSizeCombo.itemData(index)
         QSettings(SETTINGS_ORG, SETTINGS_APP).setValue("ui/iconSize", key)
         self.iconSizeChanged.emit(key)
+
+    def onToolbarPosChanged(self, index: int):
+        key = self.toolbarPosCombo.itemData(index)
+        QSettings(SETTINGS_ORG, SETTINGS_APP).setValue("ui/toolbarPos", key)
+        self.toolbarPosChanged.emit(key)
 
     def _selectCurrentDevice(self):
         current = self._currentDevice()
