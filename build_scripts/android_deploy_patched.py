@@ -176,10 +176,45 @@ def _install_package_workaround() -> None:
     BuildozerConfig._package_id_workaround = True
 
 
+def _install_buildtools_rc_workaround() -> None:
+    """Exclude release-candidate build-tools from buildozer's selection.
+
+    buildozer 1.6.0 picks the highest available build-tools version with
+    ``sorted(...)[-1]`` and does not filter out release candidates.  When the
+    newest entry in the SDK repository is an ``*rc1`` build that Google has
+    since removed, ``sdkmanager install build-tools;<ver>`` fails with
+    "Failed to find package" and aborts the whole build.  pyside6's own
+    ``find_latest_buildtools_version`` already drops ``rc`` versions; mirror
+    that here so buildozer settles on the newest stable build-tools.
+    """
+    try:
+        from buildozer.targets.android import TargetAndroid
+    except Exception:  # noqa: BLE001 - buildozer not importable yet
+        return
+    if getattr(TargetAndroid, "_beatica_rc_workaround", False):
+        return
+
+    original_list = TargetAndroid._android_list_build_tools_versions
+
+    def _android_list_build_tools_versions(self):
+        versions = original_list(self)
+        # packaging.version.Version renders an rc as e.g. "38.0.0rc1".
+        stable = [v for v in versions if "rc" not in str(v)]
+        # If every candidate is an rc (unlikely), fall back to the full list so
+        # behaviour is unchanged rather than empty.
+        return stable or versions
+
+    TargetAndroid._android_list_build_tools_versions = (
+        _android_list_build_tools_versions
+    )
+    TargetAndroid._beatica_rc_workaround = True
+
+
 _install_workaround()
 _install_requirements_workaround()
 _install_include_exts_workaround()
 _install_orientation_workaround()
 _install_package_workaround()
+_install_buildtools_rc_workaround()
 
 runpy.run_path(str(scripts_dir / "android_deploy.py"), run_name="__main__")
