@@ -10,30 +10,39 @@ from etc import diagnostics
 diagnostics.install()
 
 import PySide6
-from PySide6 import QtMultimedia
-from PySide6.QtCore import QSettings, QSize, Qt, QTimer, QUrl
+from PySide6.QtCore import QFile, QFileInfo, QPoint, QSettings, QSize, Qt, QTimer, QUrl
 from PySide6.QtGui import QAction, QActionGroup, QColor, QIcon, QKeyEvent, QPalette
 from PySide6.QtWidgets import (
     QApplication,
+    QFrame,
+    QGridLayout,
+    QHBoxLayout,
+    QLabel,
     QMainWindow,
     QMenu,
     QMessageBox,
+    QPushButton,
     QScrollArea,
     QSplitter,
+    QTabWidget,
     QToolBar,
+    QVBoxLayout,
+    QWidget,
 )
 
 from etc import constants as Const
+from objects import presets as Presets
+from objects.audio_engine import AudioEngine
 from objects.chart import Chart, Difficulty
 from objects.edit import EditingChart, EditMode
 from objects.note import Change, Layer
 from objects.serialize import loadProject, saveBinary, saveProject
 from objects.types import FixedInteger
-from widets.chart_view import ChartViewWidget
-from widets.details_view import DetailsViewWidget
-from widets.file_dialogs import FileDialogController
-from widets.front_view import FrontViewWidget
-from widets.settings_view import SettingsDialog, applySavedAudioSettings
+from widgets.chart_view import ChartViewWidget
+from widgets.details_view import DetailsViewWidget
+from widgets.file_dialogs import FileDialogController
+from widgets.front_view import FrontViewWidget
+from widgets.settings_view import SettingsDialog, applySavedAudioSettings
 
 ICON_SIZES = {"small": 20, "medium": 32, "large": 48}
 
@@ -89,28 +98,26 @@ class MainWindow(QMainWindow):
                 layers=[
                     Layer(
                         id=0,
-                        changes=[],
+                        name="Default",
+                        changes=[
+                            Change(
+                                beat=0.0,
+                                bpm=120,
+                                speedRate=1.0,
+                                timeSignature=FixedInteger(major=4, minor=4),
+                            )
+                        ],
                         skyNote=0,
-                    )
-                ],
-                globalChanges=[
-                    Change(
-                        beat=0.0,
-                        bpm=120,
-                        speedRate=1.0,
-                        timeSignature=FixedInteger(major=4, minor=4),
                     )
                 ],
             )
         )
 
-        self.player = QtMultimedia.QMediaPlayer()
-        self.audioOutput = QtMultimedia.QAudioOutput()
-        self.player.setAudioOutput(self.audioOutput)
-        self.audioOutput.setVolume(1.0)
+        self.player = AudioEngine(self)
+        self.player.setVolume(1.0)
 
         # 保存済みの音声設定（出力デバイス・低遅延モード）を適用
-        applySavedAudioSettings(self.player, self.audioOutput)
+        applySavedAudioSettings(self.player)
 
         self.setWindowTitle("BEATiCA EDiTOR")
         self.resize(Const.WINDOW_WIDTH, Const.WINDOW_HEIGHT)
@@ -173,21 +180,13 @@ class MainWindow(QMainWindow):
         # 編集
         editMenu = QMenu("編集", self)
         menubar.addMenu(editMenu)
-        editMenu.addAction("元に戻す\tCtrl+Z", self.chartAreaCanvas.undo)
-        editMenu.addAction("やり直し\tCtrl+Y", self.chartAreaCanvas.redo)
+        editMenu.addAction("元に戻す\tCtrl+Z", self._undo)
+        editMenu.addAction("やり直し\tCtrl+Y", self._redo)
         editMenu.addSeparator()
-        self.copyAction = editMenu.addAction(
-            "コピー\tCtrl+C", self.chartAreaCanvas.copySelectedNotes
-        )
-        self.pasteAction = editMenu.addAction(
-            "ペースト\tCtrl+V", self.chartAreaCanvas.pasteNotes
-        )
-        self.selectAllAction = editMenu.addAction(
-            "全て選択\tCtrl+A", self.chartAreaCanvas.selectAllNotes
-        )
-        self.deleteAction = editMenu.addAction(
-            "削除\tDelete", self.chartAreaCanvas.deleteSelectedNotes
-        )
+        self.copyAction = editMenu.addAction("コピー\tCtrl+C", self._copy)
+        self.pasteAction = editMenu.addAction("ペースト\tCtrl+V", self._paste)
+        self.selectAllAction = editMenu.addAction("全て選択\tCtrl+A", self._selectAll)
+        self.deleteAction = editMenu.addAction("削除\tDelete", self._delete)
 
         editMenu.addSeparator()
         settingsAction = QAction("設定...", self)
@@ -232,7 +231,7 @@ class MainWindow(QMainWindow):
         QTimer.singleShot(0, self.chartAreaCanvas.update)
 
     def settingsAction(self):
-        dialog = SettingsDialog(self.player, self.audioOutput, self)
+        dialog = SettingsDialog(self.player, self)
         dialog.autosaveIntervalChanged.connect(self.onAutosaveIntervalChanged)
         dialog.iconSizeChanged.connect(lambda _key: self.applyIconSize())
         dialog.exec()
@@ -295,9 +294,41 @@ class MainWindow(QMainWindow):
         if IS_ANDROID:
             QApplication.quit()
 
-    def _toUrl(self, path: str) -> QUrl:
-        """content:// はそのまま、それ以外はローカルパスとして扱う"""
-        return QUrl(path) if path.startswith("content://") else QUrl.fromLocalFile(path)
+    def _ensureLocalFile(self, path: str) -> str:
+        """選択パスを「ローカル実体パス」へ正規化して返す。
+
+        iOS のドキュメントピッカー（セキュリティスコープ付きURL）や Android の
+        content:// など、そのままでは読めない/後から消える可能性があるパスは、
+        アプリの書き込み可能ディレクトリ（imports/）へコピーして実体を作る。
+        これにより「アプリのフォルダに手動で置く」必要が無くなり、再生も可能になる。
+        """
+        # file:// URL はローカルパスへ変換してから扱う
+        if path.startswith("file://"):
+            local = QUrl(path).toLocalFile()
+            if local:
+                path = local
+
+        # 既にローカル実ファイルとして読めるならそのまま
+        if Path(path).is_file():
+            return path
+
+        src = QFile(path)
+        if not src.open(QFile.OpenModeFlag.ReadOnly):
+            return path  # 開けなければ呼び出し側のエラー処理に任せる
+
+        import_dir = writableDataDir() / "imports"
+        import_dir.mkdir(parents=True, exist_ok=True)
+        name = QFileInfo(path).fileName() or "import.bin"
+        stamp = datetime.now().strftime("%Y%m%d_%H%M%S")
+        target = import_dir / f"{stamp}_{name}"
+        dst = QFile(str(target))
+        if not dst.open(QFile.OpenModeFlag.WriteOnly):
+            src.close()
+            return path
+        dst.write(src.readAll())
+        dst.close()
+        src.close()
+        return str(target)
 
     def _startOpenAudio(self):
         self._pendingFileAction = "importAudio"
@@ -370,13 +401,13 @@ class MainWindow(QMainWindow):
 
         try:
             if action == "importAudio":
-                # 選択パスが実在し読み取り可能か確認（サイドロ−ド環境で
-                # アクセス不能な場所を指す場合があるため）
-                src = Path(path)
-                if not src.is_file():
+                # iOS のピッカーや content:// は直接読めないことがあるため、
+                # アプリのデータフォルダへ実体をコピーしてから再生する。
+                local = self._ensureLocalFile(path)
+                if not Path(local).is_file():
                     raise FileNotFoundError(path)
-                self.bgmPath = path
-                self.player.setSource(self._toUrl(path))
+                self.bgmPath = local
+                self.player.setSource(QUrl.fromLocalFile(local))
                 self.chartAreaCanvas.syncWidth()
             elif action == "saveProject":
                 target = path if path.endswith(".beaproj") else f"{path}.beaproj"
@@ -387,14 +418,20 @@ class MainWindow(QMainWindow):
                     self._closeAfterSave = False
                     self.close()
             elif action == "loadProject":
-                chart, bgm = loadProject(Path(path))
+                local = self._ensureLocalFile(path)
+                chart, bgm = loadProject(Path(local))
                 self.editing.loadChart(chart)
-                self.currentProjectPath = Path(path)
-                self.bgmPath = bgm or None
+                self.currentProjectPath = Path(local)
                 if bgm:
-                    self.player.setSource(self._toUrl(bgm))
+                    local_bgm = self._ensureLocalFile(bgm)
+                    self.bgmPath = local_bgm
+                    self.player.setSource(QUrl.fromLocalFile(local_bgm))
+                else:
+                    self.bgmPath = None
                 self.chartAreaCanvas.onChartChanged()
                 self.detailsView.updateNoteInfo()
+                self.detailsView.refreshLayerList()
+                self.detailsView.refreshChartInfo()
                 self.markSaved()
             elif action == "exportBinary":
                 target = path if path.endswith(".bea") else f"{path}.bea"
@@ -408,8 +445,8 @@ class MainWindow(QMainWindow):
                 self,
                 "ファイル操作に失敗しました",
                 "ファイルを読み書きできませんでした。\n"
-                "iOS では Files アプリでこのアプリのフォルダに"
-                "ファイルを置いてから選んでください。\n\n"
+                "選択したファイルをアプリのデータフォルダにコピーできない"
+                "場合があります。\n\n"
                 f"{e}",
             )
 
@@ -430,10 +467,17 @@ class MainWindow(QMainWindow):
             self.editing.chart, folder / f"autosave_{stamp}.beaproj", self.bgmPath
         )
 
+    def _addToolBar(self, bar):
+        """スマホ版は下部、PC版は既定（上部）にツールバーを追加。"""
+        if getattr(self, "uiType", "pc") == "mobile":
+            self.addToolBar(Qt.ToolBarArea.BottomToolBarArea, bar)
+        else:
+            self.addToolBar(bar)
+
     def setupToolbar(self):
         toolbar = QToolBar("メインツールバー", self)
         self.toolbar = toolbar
-        self.addToolBar(toolbar)
+        self._addToolBar(toolbar)
 
         actionGroup = QActionGroup(self)
         actionGroup.setExclusive(True)
@@ -501,7 +545,29 @@ class MainWindow(QMainWindow):
         # タッチ操作バー（スマホ横画面向け: 修飾キー・右クリック不要）
         touchBar = QToolBar("タッチ操作", self)
         self.touchBar = touchBar
-        self.addToolBar(touchBar)
+        self._addToolBar(touchBar)
+
+        touchUndoAction = QAction(
+            QIcon(Const.assetPath("images", "icons", "toolbar", "undo.png")),
+            "元に戻す",
+            self,
+        )
+        touchUndoAction.setToolTip("元に戻す")
+        touchUndoAction.triggered.connect(self._undo)
+        touchBar.addAction(touchUndoAction)
+        self.touchUndoAction = touchUndoAction
+
+        touchRedoAction = QAction(
+            QIcon(Const.assetPath("images", "icons", "toolbar", "redo.png")),
+            "やり直し",
+            self,
+        )
+        touchRedoAction.setToolTip("やり直し")
+        touchRedoAction.triggered.connect(self._redo)
+        touchBar.addAction(touchRedoAction)
+        self.touchRedoAction = touchRedoAction
+
+        touchBar.addSeparator()
 
         zoomInAction = QAction(
             QIcon(Const.assetPath("images", "icons", "toolbar", "zoom_in.png")),
@@ -537,7 +603,7 @@ class MainWindow(QMainWindow):
             self,
         )
         touchCopyAction.setToolTip("コピー")
-        touchCopyAction.triggered.connect(self.chartAreaCanvas.copySelectedNotes)
+        touchCopyAction.triggered.connect(self._copy)
         touchBar.addAction(touchCopyAction)
         self.touchCopyAction = touchCopyAction
 
@@ -547,7 +613,7 @@ class MainWindow(QMainWindow):
             self,
         )
         touchPasteAction.setToolTip("ペースト")
-        touchPasteAction.triggered.connect(self.chartAreaCanvas.pasteNotes)
+        touchPasteAction.triggered.connect(self._paste)
         touchBar.addAction(touchPasteAction)
         self.touchPasteAction = touchPasteAction
 
@@ -557,14 +623,14 @@ class MainWindow(QMainWindow):
             self,
         )
         touchDeleteAction.setToolTip("削除")
-        touchDeleteAction.triggered.connect(self.chartAreaCanvas.deleteSelectedNotes)
+        touchDeleteAction.triggered.connect(self._delete)
         touchBar.addAction(touchDeleteAction)
         self.touchDeleteAction = touchDeleteAction
 
         # 再生・シーク操作バー
         playbackBar = QToolBar("再生操作", self)
         self.playbackBar = playbackBar
-        self.addToolBar(playbackBar)
+        self._addToolBar(playbackBar)
 
         stepBackAction = QAction(
             QIcon(Const.assetPath("images", "icons", "toolbar", "step_back.png")),
@@ -572,7 +638,7 @@ class MainWindow(QMainWindow):
             self,
         )
         stepBackAction.setToolTip("1ビートスナップ戻す")
-        stepBackAction.triggered.connect(self.chartAreaCanvas.stepBeatBack)
+        stepBackAction.triggered.connect(self._stepBack)
         playbackBar.addAction(stepBackAction)
         self.stepBackAction = stepBackAction
 
@@ -582,7 +648,7 @@ class MainWindow(QMainWindow):
             self,
         )
         stopAction.setToolTip("停止")
-        stopAction.triggered.connect(self.chartAreaCanvas.stop)
+        stopAction.triggered.connect(self._stop)
         playbackBar.addAction(stopAction)
         self.stopAction = stopAction
 
@@ -592,9 +658,8 @@ class MainWindow(QMainWindow):
             self,
         )
         self.playPauseAction.setToolTip("再生/一時停止")
-        self.playPauseAction.triggered.connect(self.chartAreaCanvas.togglePlay)
+        self.playPauseAction.triggered.connect(self._togglePlay)
         playbackBar.addAction(self.playPauseAction)
-        self.chartAreaCanvas.playbackStateChanged.connect(self.onPlaybackStateChanged)
 
         stepForwardAction = QAction(
             QIcon(Const.assetPath("images", "icons", "toolbar", "step_forward.png")),
@@ -602,7 +667,7 @@ class MainWindow(QMainWindow):
             self,
         )
         stepForwardAction.setToolTip("1ビートスナップ進める")
-        stepForwardAction.triggered.connect(self.chartAreaCanvas.stepBeatForward)
+        stepForwardAction.triggered.connect(self._stepForward)
         playbackBar.addAction(stepForwardAction)
         self.stepForwardAction = stepForwardAction
 
@@ -650,77 +715,172 @@ class MainWindow(QMainWindow):
         self.touchDeleteAction.setEnabled(hasSel)
         self.touchPasteAction.setEnabled(hasClip and pasteable)
 
+    # --- アクティブタブのキャンバスへ動的ディスパッチ（複数タイムライン対応） ---
+    def _undo(self):
+        self.chartAreaCanvas.undo()
+
+    def _redo(self):
+        self.chartAreaCanvas.redo()
+
+    def _copy(self):
+        self.chartAreaCanvas.copySelectedNotes()
+
+    def _paste(self):
+        self.chartAreaCanvas.pasteNotes()
+
+    def _selectAll(self):
+        self.chartAreaCanvas.selectAllNotes()
+
+    def _delete(self):
+        self.chartAreaCanvas.deleteSelectedNotes()
+
+    def _stepBack(self):
+        self.chartAreaCanvas.stepBeatBack()
+
+    def _stepForward(self):
+        self.chartAreaCanvas.stepBeatForward()
+
+    def _stop(self):
+        self.chartAreaCanvas.stop()
+
+    def _togglePlay(self):
+        self.chartAreaCanvas.togglePlay()
+
+    def _savePreset(self, name: str):
+        notes = self.chartAreaCanvas.collectPresetNotes()
+        if not notes:
+            return
+        Presets.addPreset(name, notes)
+
+    def _resolveUiType(self) -> str:
+        """UIタイプを解決する（設定: auto/pc/mobile。autoは画面幅で判定）。"""
+        value = str(QSettings("BEATiCA", "EDiTOR").value("ui/type", "auto"))
+        if value in ("pc", "mobile"):
+            return value
+        screen = QApplication.primaryScreen()
+        width = screen.geometry().width() if screen is not None else Const.WINDOW_WIDTH
+        return "mobile" if width < 1100 else "pc"
+
     def setupWidget(self):
-        verticalSplitter = QSplitter(Qt.Orientation.Vertical)
-        horizontalSplitter = QSplitter(Qt.Orientation.Horizontal)
+        self.uiType = self._resolveUiType()
 
-        # チャートエリア
-        chartScrollArea = QScrollArea(verticalSplitter)
-        self.chartScrollArea = chartScrollArea
-        self.chartAreaCanvas = ChartViewWidget(
-            self.editing, chartScrollArea, self.player
-        )
+        # --- 共通ウィジェット（PC/スマホ共通） ---
+        self.chartCanvases: list[ChartViewWidget] = []
+        self.chartScrollAreas: list[QScrollArea] = []
 
-        chartScrollArea.setWidget(self.chartAreaCanvas)
-        chartScrollArea.setWidgetResizable(False)
-
-        # ズーム・スナップ変更をタイトルに反映
-        self.chartAreaCanvas.viewSettingsChanged.connect(self.onViewSettingsChanged)
-
-        # 正面図
-        frontViewScrollArea = QScrollArea(verticalSplitter)
-        self.frontViewScrollArea = frontViewScrollArea
-        frontViewCanvas = FrontViewWidget(self.editing, self.chartAreaCanvas)
-
-        frontViewScrollArea.setWidget(frontViewCanvas)
-        frontViewScrollArea.setWidgetResizable(True)
-
-        verticalSplitter.addWidget(chartScrollArea)
-        verticalSplitter.addWidget(frontViewScrollArea)
-
-        verticalSplitter.splitterMoved.connect(self.chartAreaCanvas.onResized)
-
-        verticalSplitter.setStretchFactor(0, 3)
-        verticalSplitter.setStretchFactor(1, 1)
-        verticalSplitter.setSizes(
-            [int(Const.WINDOW_HEIGHT * 0.6), int(Const.WINDOW_HEIGHT * 0.4)]
-        )
-
-        # 楽曲情報編集
+        # 楽曲情報編集（詳細）
         self.detailsView = DetailsViewWidget(self.editing)
-        self.detailsView.chartChanged.connect(self.chartAreaCanvas.onChartChanged)
-        self.chartAreaCanvas.noteSelectionChanged.connect(
-            self.detailsView.updateNoteInfo
-        )
 
-        # 表示設定コンボ → チャートビュー
-        self.detailsView.zoomChanged.connect(self.chartAreaCanvas.setZoomFactor)
-        self.detailsView.snapChanged.connect(self.chartAreaCanvas.setSnapValue)
+        # 最初のタイムライン（プライマリ）
+        self.chartScrollArea, self.chartAreaCanvas = self._createChartCanvas()
+
+        # 詳細 → アクティブなキャンバスへ動的ディスパッチ（複数タイムライン対応）
+        self.detailsView.chartChanged.connect(
+            lambda: self.chartAreaCanvas.onChartChanged()
+        )
+        self.detailsView.zoomChanged.connect(
+            lambda v: self.chartAreaCanvas.setZoomFactor(v)
+        )
+        self.detailsView.snapChanged.connect(
+            lambda v: self.chartAreaCanvas.setSnapValue(v)
+        )
         self.detailsView.laneDivisionChanged.connect(
-            self.chartAreaCanvas.setLaneDivision
+            lambda v: self.chartAreaCanvas.setLaneDivision(v)
         )
-
-        # スカイノーツの付与/解除
         self.detailsView.attachSkyNoteRequested.connect(
-            self.chartAreaCanvas.attachSkyNoteToSelection
+            lambda: self.chartAreaCanvas.attachSkyNoteToSelection()
         )
         self.detailsView.detachSkyNoteRequested.connect(
-            self.chartAreaCanvas.detachSkyNoteFromSelection
+            lambda: self.chartAreaCanvas.detachSkyNoteFromSelection()
         )
-        self.detailsView.addKnotRequested.connect(self.chartAreaCanvas.addKnot)
+        self.detailsView.addKnotRequested.connect(
+            lambda: self.chartAreaCanvas.addKnot()
+        )
         self.detailsView.removeKnotRequested.connect(
-            self.chartAreaCanvas.removeSelectedKnot
+            lambda: self.chartAreaCanvas.removeSelectedKnot()
         )
-        self.chartAreaCanvas.skyKnotsChanged.connect(self.detailsView.refreshKnotList)
         self.detailsView.skyKnotCurveChanged.connect(
-            self.chartAreaCanvas.setSkyKnotCurve
+            lambda i, lane_curve, pos_curve: self.chartAreaCanvas.setSkyKnotCurve(
+                i, lane_curve, pos_curve
+            )
         )
+        self.detailsView.otherLayerModeChanged.connect(
+            lambda v: self.chartAreaCanvas.setOtherLayerMode(v)
+        )
+        self.detailsView.gotoMeasureRequested.connect(
+            lambda m: self.chartAreaCanvas.goToMeasure(m)
+        )
+        self.detailsView.speedChanged.connect(
+            lambda s: self.chartAreaCanvas.setPlaybackSpeed(s)
+        )
+        self.detailsView.interpolateHiSpeedRequested.connect(
+            lambda: self.chartAreaCanvas.interpolateHiSpeed()
+        )
+        self.detailsView.savePresetRequested.connect(self._savePreset)
+        self.detailsView.applyPresetRequested.connect(
+            lambda notes: self.chartAreaCanvas.applyPresetNotes(notes)
+        )
+
+        # 正面図
+        self.frontViewScrollArea = QScrollArea()
+        frontViewCanvas = FrontViewWidget(self.editing, self.chartAreaCanvas)
+        self.frontViewScrollArea.setWidget(frontViewCanvas)
+        self.frontViewScrollArea.setWidgetResizable(True)
 
         # 初期の表示設定を反映
         self.chartAreaCanvas.emitViewSettings()
         # 初期はノーツ未選択の状態を表示
         self.detailsView.updateNoteInfo()
 
+        if self.uiType == "mobile":
+            self._arrangeMobile()
+        else:
+            self._arrangePc()
+
+    def _createChartCanvas(self):
+        """チャートキャンバス＋スクロール領域を生成し、共通シグナルを配線する。"""
+        scrollArea = QScrollArea()
+        canvas = ChartViewWidget(self.editing, scrollArea, self.player)
+        # モバイルは離しても確定せず、フローティングのボタンで確定/キャンセル
+        canvas.confirmPasteOnRelease = self.uiType != "mobile"
+        scrollArea.setWidget(canvas)
+        scrollArea.setWidgetResizable(False)
+        # キャンバスごとのシグナル（全タイムライン共通のスロットへ）
+        canvas.viewSettingsChanged.connect(self.onViewSettingsChanged)
+        canvas.noteSelectionChanged.connect(self.detailsView.updateNoteInfo)
+        canvas.noteSelectionChanged.connect(self._onNoteSelectionChangedForOverlay)
+        canvas.playbackStateChanged.connect(self.onPlaybackStateChanged)
+        canvas.skyKnotsChanged.connect(self.detailsView.refreshKnotList)
+        canvas.clipboardChanged.connect(self.updateEditActions)
+        canvas.pasteModeChanged.connect(self._onPasteModeChanged)
+        self.chartCanvases.append(canvas)
+        self.chartScrollAreas.append(scrollArea)
+        return scrollArea, canvas
+
+    def _addTimelineTab(self):
+        """新しいタイムライン（チャートビュー）をタブとして追加する。"""
+        scrollArea, _canvas = self._createChartCanvas()
+        # 正面図タブの前（= タイムラインタブの末尾）に挿入する
+        insertAt = len(self.chartCanvases) - 1
+        index = self.mobileTabs.insertTab(
+            insertAt, scrollArea, f"タイムライン {len(self.chartCanvases)}"
+        )
+        self.mobileTabs.setCurrentIndex(index)
+        self._onMobileTabChanged(index)
+
+    def _arrangePc(self):
+        """PC版レイアウト（従来のまま）。"""
+        verticalSplitter = QSplitter(Qt.Orientation.Vertical)
+        verticalSplitter.addWidget(self.chartScrollArea)
+        verticalSplitter.addWidget(self.frontViewScrollArea)
+        verticalSplitter.splitterMoved.connect(self.chartAreaCanvas.onResized)
+        verticalSplitter.setStretchFactor(0, 3)
+        verticalSplitter.setStretchFactor(1, 1)
+        verticalSplitter.setSizes(
+            [int(Const.WINDOW_HEIGHT * 0.6), int(Const.WINDOW_HEIGHT * 0.4)]
+        )
+
+        horizontalSplitter = QSplitter(Qt.Orientation.Horizontal)
         horizontalSplitter.addWidget(verticalSplitter)
         horizontalSplitter.addWidget(self.detailsView)
         horizontalSplitter.setStretchFactor(0, 3)
@@ -728,8 +888,184 @@ class MainWindow(QMainWindow):
         horizontalSplitter.setSizes(
             [int(Const.WINDOW_WIDTH * 0.75), int(Const.WINDOW_WIDTH * 0.25)]
         )
-
         self.setCentralWidget(horizontalSplitter)
+
+    def _arrangeMobile(self):
+        """スマホ版レイアウト（複数タイムラインのタブ＋詳細オーバーレイ）。"""
+        # タイムライン（チャート）タブ＋正面図タブ
+        self.mobileTabs = QTabWidget()
+        for i, scrollArea in enumerate(self.chartScrollAreas):
+            title = "チャート" if i == 0 else f"タイムライン {i + 1}"
+            self.mobileTabs.addTab(scrollArea, title)
+        self.mobileTabs.addTab(self.frontViewScrollArea, "正面図")
+        self.mobileTabs.currentChanged.connect(self._onMobileTabChanged)
+
+        # タブ一覧グリッド（Chrome風）＋タイムライン追加ボタン
+        corner = QWidget()
+        corner_layout = QHBoxLayout(corner)
+        corner_layout.setContentsMargins(0, 0, 0, 0)
+        corner_layout.setSpacing(4)
+        addTabButton = QPushButton("＋")
+        addTabButton.setFixedSize(32, 28)
+        addTabButton.clicked.connect(self._addTimelineTab)
+        corner_layout.addWidget(addTabButton)
+        self._tabGridButton = QPushButton("▦")
+        self._tabGridButton.setFixedSize(32, 28)
+        self._tabGridButton.clicked.connect(self._showTabGrid)
+        corner_layout.addWidget(self._tabGridButton)
+        self.mobileTabs.setCornerWidget(corner, Qt.Corner.TopRightCorner)
+
+        root = QWidget()
+        root_layout = QVBoxLayout(root)
+        root_layout.setContentsMargins(0, 0, 0, 0)
+        root_layout.addWidget(self.mobileTabs)
+        self.setCentralWidget(root)
+
+        # 詳細オーバーレイ（選択で自動表示・Xで閉じる）
+        self.detailsOverlay = QFrame(root)
+        self.detailsOverlay.setStyleSheet("QFrame { background-color: #2b2b2b; }")
+        overlay_layout = QVBoxLayout(self.detailsOverlay)
+        overlay_layout.setContentsMargins(0, 0, 0, 0)
+        overlay_layout.setSpacing(0)
+
+        header = QHBoxLayout()
+        header.setContentsMargins(8, 4, 8, 4)
+        header.addWidget(QLabel("詳細"))
+        header.addStretch()
+        closeButton = QPushButton("×")
+        closeButton.setFixedSize(32, 28)
+        closeButton.clicked.connect(self._closeDetailsOverlay)
+        header.addWidget(closeButton)
+        overlay_layout.addLayout(header)
+
+        overlay_layout.addWidget(self.detailsView)
+        self.detailsOverlay.hide()
+
+        # 選択中のフローティングアクション（スマホ・下部中央）
+        self.floatingActions = QFrame(root)
+        self.floatingActions.setStyleSheet("QFrame { background-color: #3a3a3a; }")
+        fa_layout = QHBoxLayout(self.floatingActions)
+        fa_layout.setContentsMargins(8, 4, 8, 4)
+        fa_copy = QPushButton("コピー")
+        fa_copy.clicked.connect(self._copy)
+        fa_delete = QPushButton("削除")
+        fa_delete.clicked.connect(self._delete)
+        fa_layout.addWidget(fa_copy)
+        fa_layout.addWidget(fa_delete)
+        # 貼り付けモード中の確定/キャンセル
+        self.pasteConfirmButton = QPushButton("確定")
+        self.pasteConfirmButton.clicked.connect(
+            lambda: self.chartAreaCanvas.confirmPaste()
+        )
+        self.pasteCancelButton = QPushButton("キャンセル")
+        self.pasteCancelButton.clicked.connect(
+            lambda: self.chartAreaCanvas.cancelPaste()
+        )
+        self.pasteConfirmButton.hide()
+        self.pasteCancelButton.hide()
+        fa_layout.addWidget(self.pasteConfirmButton)
+        fa_layout.addWidget(self.pasteCancelButton)
+        self.floatingActions.hide()
+
+    def _onPasteModeChanged(self, pasting: bool):
+        """貼り付けモードの出入りでフローティングのボタンを切替（スマホ）。"""
+        confirm = getattr(self, "pasteConfirmButton", None)
+        cancel = getattr(self, "pasteCancelButton", None)
+        if confirm is None or cancel is None:
+            return
+        confirm.setVisible(pasting)
+        cancel.setVisible(pasting)
+        floating = getattr(self, "floatingActions", None)
+        if floating is not None:
+            if pasting:
+                floating.show()
+                floating.raise_()
+                self._positionFloatingActions()
+            elif not self.editing.selectedNotes:
+                floating.hide()
+
+    def _closeDetailsOverlay(self):
+        overlay = getattr(self, "detailsOverlay", None)
+        if overlay is not None:
+            overlay.hide()
+
+    def _onNoteSelectionChangedForOverlay(self):
+        """スマホ版: ノーツ選択で詳細オーバーレイを自動表示（選択解除で非表示）。"""
+        if getattr(self, "uiType", "pc") != "mobile":
+            return
+        overlay = getattr(self, "detailsOverlay", None)
+        if overlay is None:
+            return
+        if self.editing.selectedNotes:
+            width = int(self.width() * 0.7)
+            overlay.setGeometry(self.width() - width, 0, width, self.height())
+            overlay.show()
+            overlay.raise_()
+        else:
+            overlay.hide()
+
+        # フローティングアクションの表示切替
+        floating = getattr(self, "floatingActions", None)
+        if floating is not None:
+            if self.editing.selectedNotes:
+                floating.show()
+                floating.raise_()
+                self._positionFloatingActions()
+            else:
+                floating.hide()
+
+    def _positionFloatingActions(self):
+        floating = getattr(self, "floatingActions", None)
+        if floating is None or not floating.isVisible():
+            return
+        hint = floating.sizeHint()
+        x = max(0, (self.width() - hint.width()) // 2)
+        y = max(0, self.height() - hint.height() - 8)
+        floating.setGeometry(x, y, hint.width(), hint.height())
+
+    def _showTabGrid(self):
+        """タブ一覧をグリッドで表示（Chromeのタブ切替風）。"""
+        tabs = self.mobileTabs
+        old = getattr(self, "_tabGrid", None)
+        if old is not None:
+            old.close()
+            self._tabGrid = None
+            return
+
+        grid = QFrame(self.mobileTabs)
+        grid.setStyleSheet("QFrame { background-color: #2b2b2b; }")
+        gl = QGridLayout(grid)
+        gl.setContentsMargins(8, 8, 8, 8)
+        gl.setSpacing(6)
+        for i in range(tabs.count()):
+            button = QPushButton(tabs.tabText(i))
+            button.setMinimumSize(120, 48)
+            button.clicked.connect(lambda _=False, idx=i: self._selectTab(idx))
+            gl.addWidget(button, i // 3, i % 3)
+
+        self._tabGrid = grid
+        grid.move(
+            self._tabGridButton.mapTo(
+                self.mobileTabs, QPoint(0, self._tabGridButton.height())
+            )
+        )
+        grid.show()
+        grid.raise_()
+
+    def _selectTab(self, index: int):
+        self.mobileTabs.setCurrentIndex(index)
+        grid = getattr(self, "_tabGrid", None)
+        if grid is not None:
+            grid.close()
+            self._tabGrid = None
+
+    def _onMobileTabChanged(self, index: int):
+        """タブ切替でアクティブなタイムライン（キャンバス）を更新。"""
+        canvases = getattr(self, "chartCanvases", [])
+        if 0 <= index < len(canvases):
+            self.chartAreaCanvas = canvases[index]
+            self.updateEditActions()
+            self.chartAreaCanvas.syncWidth()
 
     def onViewSettingsChanged(self, zoom: float, snap: int, laneDivision: int):
         # ホイール等での変更を表示設定コンボへ反映（タイトル表示は廃止）
@@ -738,6 +1074,13 @@ class MainWindow(QMainWindow):
     def resizeEvent(self, event):
         super().resizeEvent(event)
         self.chartAreaCanvas.syncWidth()
+        # スマホ版の詳細オーバーレイを中央の右70%に配置
+        overlay = getattr(self, "detailsOverlay", None)
+        if overlay is not None and overlay.isVisible():
+            width = int(self.width() * 0.7)
+            overlay.setGeometry(self.width() - width, 0, width, self.height())
+            overlay.raise_()
+        self._positionFloatingActions()
 
     def keyPressEvent(self, event: QKeyEvent):
         # Android の戻るキーでアプリを終了（保存確認を挟む）
@@ -747,6 +1090,14 @@ class MainWindow(QMainWindow):
 
         if event.key() == Qt.Key.Key_Space:
             self.chartAreaCanvas.togglePlay()
+            return
+
+        # 貼り付けモード中の Esc はキャンセル
+        if (
+            event.key() == Qt.Key.Key_Escape
+            and self.chartAreaCanvas.pasteData is not None
+        ):
+            self.chartAreaCanvas.cancelPaste()
             return
 
         modifiers = event.modifiers()

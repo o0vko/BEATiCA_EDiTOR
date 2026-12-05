@@ -4,13 +4,14 @@ import json
 import struct
 from pathlib import Path
 
-from objects.chart import Chart, Difficulty
+from objects.chart import Chart, Difficulty, ensureLayers
 from objects.note import (
     Change,
     CurveType,
     FlickType,
     Layer,
     LongNote,
+    LongNoteStepType,
     Note,
     NoteFlag,
     SkyNote,
@@ -21,9 +22,12 @@ from objects.types import FixedInteger
 # --- 本番バイナリ(.bea)のバージョン ---
 # 1: 初期（読み込み不可。id の長さを持たないため）
 # 2: id の長さを前置、スカイノーツの knot に lane/positionY それぞれの
-#    curveType を追加
+#    curveType を追加。イベントは globalChanges に保持。
+# 3: globalChanges セクションを廃止。イベントは各レイヤー(既定は Default=id0)
+#    の changes に保持。v2 以前は読み込み時に先頭レイヤーへ移行する。
+# 4: ノーツにロングノーツ中間点の種別(longNoteStep: normal/hidden/skip)を追加。
 BEA_SIGNATURE = b"BEATiCA"
-BEA_VERSION = 2
+BEA_VERSION = 4
 
 
 class BeaVersionError(ValueError):
@@ -66,6 +70,7 @@ def chartToDict(chart: Chart) -> dict:
                 "flag": n.flag.name,
                 "layer": n.layer,
                 "skyNote": n.skyNote,
+                "longNoteStep": n.longNoteStep.name,
             }
             for n in chart.notes
         ],
@@ -96,6 +101,9 @@ def chartToDict(chart: Chart) -> dict:
         "layers": [
             {
                 "id": layer.id,
+                "name": layer.name,
+                "hidden": layer.hidden,
+                "locked": layer.locked,
                 "skyNote": layer.skyNote,
                 "changes": [
                     {
@@ -109,20 +117,41 @@ def chartToDict(chart: Chart) -> dict:
             }
             for layer in chart.layers
         ],
-        "globalChanges": [
-            {
-                "beat": c.beat,
-                "bpm": c.bpm,
-                "timeSignature": _fixedDict(c.timeSignature),
-                "speedRate": c.speedRate,
-            }
-            for c in chart.globalChanges
-        ],
     }
 
 
+def _changeFromDict(c: dict) -> Change:
+    return Change(
+        beat=c["beat"],
+        bpm=c["bpm"],
+        timeSignature=_fixed(c["timeSignature"]),
+        speedRate=c["speedRate"],
+    )
+
+
 def chartFromDict(d: dict) -> Chart:
-    return Chart(
+    layers = [
+        Layer(
+            id=layer["id"],
+            name=layer.get("name", ""),
+            hidden=layer.get("hidden", False),
+            locked=layer.get("locked", False),
+            skyNote=layer["skyNote"],
+            changes=[_changeFromDict(c) for c in layer["changes"]],
+        )
+        for layer in d.get("layers", [])
+    ]
+
+    # 旧形式（イベントが globalChanges に存在）からの移行。
+    # 先頭レイヤーが空の場合はその changes へ取り込む。
+    legacy_changes = d.get("globalChanges")
+    if legacy_changes:
+        if not layers:
+            layers.append(Layer(id=0, skyNote=0, changes=[]))
+        if not layers[0].changes:
+            layers[0].changes = [_changeFromDict(c) for c in legacy_changes]
+
+    chart = Chart(
         version=d.get("version", 1),
         id=d["id"],
         difficultyType=Difficulty[d["difficultyType"]],
@@ -139,6 +168,7 @@ def chartFromDict(d: dict) -> Chart:
                 flag=NoteFlag[n["flag"]],
                 layer=n["layer"],
                 skyNote=n["skyNote"],
+                longNoteStep=LongNoteStepType[n.get("longNoteStep", "normal")],
             )
             for n in d.get("notes", [])
         ],
@@ -164,32 +194,10 @@ def chartFromDict(d: dict) -> Chart:
             )
             for s in d.get("skyNotes", [])
         ],
-        layers=[
-            Layer(
-                id=layer["id"],
-                skyNote=layer["skyNote"],
-                changes=[
-                    Change(
-                        beat=c["beat"],
-                        bpm=c["bpm"],
-                        timeSignature=_fixed(c["timeSignature"]),
-                        speedRate=c["speedRate"],
-                    )
-                    for c in layer["changes"]
-                ],
-            )
-            for layer in d.get("layers", [])
-        ],
-        globalChanges=[
-            Change(
-                beat=c["beat"],
-                bpm=c["bpm"],
-                timeSignature=_fixed(c["timeSignature"]),
-                speedRate=c["speedRate"],
-            )
-            for c in d.get("globalChanges", [])
-        ],
+        layers=layers,
     )
+    ensureLayers(chart)
+    return chart
 
 
 def saveChart(chart: Chart, path: Path):
@@ -273,10 +281,6 @@ def writeBinary(chart: Chart, path: Path) -> None:
         for layer in chart.layers:
             f.writelines(layer.toBytes())
 
-        f.write(len(chart.globalChanges).to_bytes(4, "little"))
-        for change in chart.globalChanges:
-            f.writelines(change.toBytes())
-
 
 def readBinary(path: Path) -> Chart:
     """バージョンを見て読み込み分岐する .bea ローダー"""
@@ -309,6 +313,10 @@ def readBinary(path: Path) -> Chart:
             curve_raw, flick_raw, flag_raw, layer, sky_note = struct.unpack(
                 "<IIIiI", f.read(20)
             )
+            if version >= 4:
+                (step_raw,) = struct.unpack("<I", f.read(4))
+            else:
+                step_raw = 0
             notes.append(
                 Note(
                     id=note_id,
@@ -320,6 +328,7 @@ def readBinary(path: Path) -> Chart:
                     flag=_flagFromValue(flag_raw),
                     layer=layer,
                     skyNote=sky_note,
+                    longNoteStep=_longNoteStepFromValue(step_raw),
                 )
             )
 
@@ -357,15 +366,25 @@ def readBinary(path: Path) -> Chart:
             changes = [_readChange(f) for _ in range(change_count)]
             layers.append(Layer(id=layer_id, skyNote=layer_sky, changes=changes))
 
-        (global_count,) = struct.unpack("<I", f.read(4))
-        global_changes = [_readChange(f) for _ in range(global_count)]
+        # v2 以前は末尾に globalChanges セクションがある。読み込んで先頭
+        # レイヤー（Default）へ移行する（v3 以降はセクション自体が無い）。
+        legacy_changes = []
+        if version <= 2:
+            (global_count,) = struct.unpack("<I", f.read(4))
+            legacy_changes = [_readChange(f) for _ in range(global_count)]
 
     try:
         difficulty = Difficulty(difficulty_type)
     except ValueError as e:
         raise BeaVersionError(f"{path.name}: 未知の難易度タイプです") from e
 
-    return Chart(
+    if legacy_changes:
+        if not layers:
+            layers.append(Layer(id=0, skyNote=0, changes=[]))
+        if not layers[0].changes:
+            layers[0].changes = legacy_changes
+
+    chart = Chart(
         version=version,
         id=chart_id,
         difficultyType=difficulty,
@@ -375,8 +394,9 @@ def readBinary(path: Path) -> Chart:
         longNotes=long_notes,
         skyNotes=sky_notes,
         layers=layers,
-        globalChanges=global_changes,
     )
+    ensureLayers(chart)
+    return chart
 
 
 def _readChange(f) -> Change:
@@ -408,6 +428,13 @@ def _flagFromValue(value: int) -> NoteFlag:
         return NoteFlag(value)
     except ValueError:
         return NoteFlag.none
+
+
+def _longNoteStepFromValue(value: int) -> LongNoteStepType:
+    try:
+        return LongNoteStepType(value)
+    except ValueError:
+        return LongNoteStepType.normal
 
 
 def loadBinary(path: Path) -> Chart:

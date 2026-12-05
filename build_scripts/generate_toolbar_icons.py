@@ -29,6 +29,8 @@ ICONS = {
     "play_pause": "fa5s.play",
     "pause": "fa5s.pause",
     "step_forward": "fa5s.step-forward",
+    "undo": "fa5s.undo",
+    "redo": "fa5s.redo",
 }
 
 

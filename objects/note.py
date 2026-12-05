@@ -28,6 +28,19 @@ class CurveType(enum.Enum):
     easeOutIn = 4
 
 
+class LongNoteStepType(enum.Enum):
+    """ロングノーツの中間点（コネクター）の種類（MMWのEditHoldStepType相当）。
+
+    normal: 通常（本体を描画）
+    hidden: 不可視（この中間点から次への本体を描画しない）
+    skip:   無視（この中間点を無視して前後の中間点を繋ぐ）
+    """
+
+    normal = 0
+    hidden = 1
+    skip = 2
+
+
 @dataclass(kw_only=True)
 class Change:
     beat: float
@@ -50,6 +63,11 @@ class Layer:
     id: int
     skyNote: int
     changes: list[Change]
+    # エディタ用の表示名（.beaproj にのみ保存。本番バイナリには含めない）
+    name: str = ""
+    # エディタ用の表示フラグ（.beaproj にのみ保存）
+    hidden: bool = False  # 非表示（描画しない）
+    locked: bool = False  # ロック（選択・編集不可）
 
     def toBytes(self) -> list[bytes]:
         return [
@@ -120,6 +138,8 @@ class Note:
     flag: NoteFlag
     layer: int
     skyNote: int
+    # ロングノーツの中間点のみ意味を持つ（通常/不可視/無視）
+    longNoteStep: LongNoteStepType = LongNoteStepType.normal
 
     def toBytes(self) -> list[bytes]:
         return [
@@ -132,4 +152,5 @@ class Note:
             self.flag.value.to_bytes(4, "little"),
             self.layer.to_bytes(4, "little"),
             self.skyNote.to_bytes(4, "little"),
+            self.longNoteStep.value.to_bytes(4, "little"),
         ]

@@ -1,13 +1,7 @@
 from typing import Any
 
 from PySide6.QtCore import QSettings, Signal
-from PySide6.QtMultimedia import (
-    QAudioDevice,
-    QAudioOutput,
-    QMediaDevices,
-    QMediaPlayer,
-    QPlaybackOptions,
-)
+from PySide6.QtMultimedia import QAudioDevice, QMediaDevices
 from PySide6.QtWidgets import (
     QComboBox,
     QDialog,
@@ -17,6 +11,8 @@ from PySide6.QtWidgets import (
     QSpinBox,
     QVBoxLayout,
 )
+
+from objects.audio_engine import AudioEngine
 
 # 設定の永続化キー
 SETTINGS_ORG = "BEATiCA"
@@ -29,10 +25,9 @@ class SettingsDialog(QDialog):
     autosaveIntervalChanged = Signal(int)
     iconSizeChanged = Signal(str)
 
-    def __init__(self, player: QMediaPlayer, audioOutput: QAudioOutput, parent=None):
+    def __init__(self, audio: AudioEngine, parent=None):
         super().__init__(parent)
-        self.player = player
-        self.audioOutput = audioOutput
+        self.audio = audio
 
         self.setWindowTitle("設定")
         self.setModal(True)
@@ -54,11 +49,8 @@ class SettingsDialog(QDialog):
 
         # 再生モード（低遅延）
         self.intentCombo = QComboBox()
-        self.intentCombo.addItem("標準", QPlaybackOptions.PlaybackIntent.Playback)
-        self.intentCombo.addItem(
-            "低遅延 (LowLatencyStreaming)",
-            QPlaybackOptions.PlaybackIntent.LowLatencyStreaming,
-        )
+        self.intentCombo.addItem("標準", False)
+        self.intentCombo.addItem("低遅延 (バッファを小さく)", True)
         self._selectCurrentIntent()
         form.addRow(QLabel("再生モード"), self.intentCombo)
 
@@ -91,6 +83,19 @@ class SettingsDialog(QDialog):
         self.iconSizeCombo.activated.connect(self.onIconSizeChanged)
         form.addRow(QLabel("アイコンサイズ"), self.iconSizeCombo)
 
+        # UIタイプ（自動/PC/スマホ）。変更は次回起動時に反映。
+        self.uiTypeCombo = QComboBox()
+        self.uiTypeCombo.addItem("自動 (画面幅で判定)", "auto")
+        self.uiTypeCombo.addItem("PC", "pc")
+        self.uiTypeCombo.addItem("スマホ", "mobile")
+        currentUiType = str(
+            QSettings(SETTINGS_ORG, SETTINGS_APP).value("ui/type", "auto")
+        )
+        uiTypeIndex = self.uiTypeCombo.findData(currentUiType)
+        if uiTypeIndex >= 0:
+            self.uiTypeCombo.setCurrentIndex(uiTypeIndex)
+        form.addRow(QLabel("UIタイプ (次回起動から)"), self.uiTypeCombo)
+
         layout.addLayout(form)
 
         buttons = QDialogButtonBox(
@@ -101,7 +106,7 @@ class SettingsDialog(QDialog):
         layout.addWidget(buttons)
 
     def _currentDevice(self) -> QAudioDevice:
-        return self.audioOutput.device()
+        return self.audio.audioDevice()
 
     def onAutosaveIntervalChanged(self, value: int):
         QSettings(SETTINGS_ORG, SETTINGS_APP).setValue("autosave/intervalSec", value)
@@ -121,24 +126,17 @@ class SettingsDialog(QDialog):
         self.deviceCombo.setCurrentIndex(index)
 
     def _selectCurrentIntent(self):
-        options = self.player.playbackOptions()
-        intent = options.playbackIntent()
-        index = self.intentCombo.findData(intent)
-        if index >= 0:
-            self.intentCombo.setCurrentIndex(index)
+        index = 1 if self.audio.lowLatency() else 0
+        self.intentCombo.setCurrentIndex(index)
 
     def apply(self):
         """選択内容を実際の出力へ適用して保存"""
         if self.devices:
             device = self.deviceCombo.currentData()
             if isinstance(device, QAudioDevice):
-                self.audioOutput.setDevice(device)
+                self.audio.setAudioDevice(device)
 
-        intent = self.intentCombo.currentData()
-        options = QPlaybackOptions()
-        if intent is not None:
-            options.setPlaybackIntent(intent)
-        self.player.setPlaybackOptions(options)
+        self.audio.setLowLatency(bool(self.intentCombo.currentData()))
 
         self.save()
 
@@ -148,29 +146,25 @@ class SettingsDialog(QDialog):
             settings.setValue(
                 "audio/deviceId", bytes(self.deviceCombo.currentData().id())
             )
-        intent = self.intentCombo.currentData()
-        if intent is not None:
-            settings.setValue("audio/playbackIntent", int(intent.value))
+        settings.setValue("audio/lowLatency", bool(self.intentCombo.currentData()))
+        settings.setValue("ui/type", str(self.uiTypeCombo.currentData()))
 
     def accept(self):
         self.apply()
         super().accept()
 
 
-def applySavedAudioSettings(player: QMediaPlayer, audioOutput: QAudioOutput):
+def applySavedAudioSettings(audio: AudioEngine):
     """保存済みの音声設定を読み込んで適用する（起動時に呼ぶ）"""
     settings = QSettings(SETTINGS_ORG, SETTINGS_APP)
 
     # 低遅延モード
-    intentValue = settings.value("audio/playbackIntent", None)
-    if intentValue is not None:
-        try:
-            intent = QPlaybackOptions.PlaybackIntent(int(str(intentValue)))
-        except ValueError:
-            intent = QPlaybackOptions.PlaybackIntent.Playback
-        options = QPlaybackOptions()
-        options.setPlaybackIntent(intent)
-        player.setPlaybackOptions(options)
+    raw_low_latency = settings.value("audio/lowLatency", False)
+    if isinstance(raw_low_latency, str):
+        low_latency = raw_low_latency.lower() in ("1", "true", "yes")
+    else:
+        low_latency = bool(raw_low_latency)
+    audio.setLowLatency(low_latency)
 
     # 出力デバイス
     deviceId = settings.value("audio/deviceId", None)
@@ -192,4 +186,4 @@ def applySavedAudioSettings(player: QMediaPlayer, audioOutput: QAudioOutput):
             None,
         )
         if target is not None:
-            audioOutput.setDevice(target)
+            audio.setAudioDevice(target)

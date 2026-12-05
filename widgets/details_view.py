@@ -18,9 +18,10 @@ from PySide6.QtWidgets import (
 )
 
 from etc import constants as Const
+from objects import presets as Presets
 from objects.chart import Difficulty
 from objects.edit import EditingChart
-from objects.note import CurveType, FlickType, NoteFlag
+from objects.note import CurveType, FlickType, LongNoteStepType, NoteFlag
 
 
 class DetailsViewWidget(QWidget):
@@ -34,6 +35,18 @@ class DetailsViewWidget(QWidget):
     removeKnotRequested = Signal()
     # 選択中knotの補間曲線（lane用とpositionY用）を変更。None は「自動」
     skyKnotCurveChanged = Signal(int, object, object)
+    # 他レイヤーのノーツ表示モード変更（True=すべて薄く表示, False=選択のみ）
+    otherLayerModeChanged = Signal(bool)
+    # 指定小節へ移動（1始まりの通し番号）
+    gotoMeasureRequested = Signal(int)
+    # タイムライン速度変更
+    speedChanged = Signal(float)
+    # ハイスピード補完（現在イベント→次イベント）
+    interpolateHiSpeedRequested = Signal()
+    # 選択ノーツをプリセットに登録（プリセット名）
+    savePresetRequested = Signal(str)
+    # プリセットを現在の位置に配置（notes は相対 beat の dict 列）
+    applyPresetRequested = Signal(object)
 
     def __init__(self, editing: EditingChart):
         super().__init__()
@@ -43,6 +56,10 @@ class DetailsViewWidget(QWidget):
         layout.setAlignment(Qt.AlignmentFlag.AlignTop)
 
         self.tabs = QTabWidget()
+        # タブが溢れたら横スクロール（スマホで4タブが入りきらない対策）
+        tabBar = self.tabs.tabBar()
+        if hasattr(tabBar, "setUsesScrollButtons"):
+            tabBar.setUsesScrollButtons(True)
 
         # 譜面プロパティタブ
         self.setupChartTab()
@@ -56,8 +73,19 @@ class DetailsViewWidget(QWidget):
         self.setupViewTab()
         self.tabs.addTab(self.viewTab, "表示設定")
 
+        # レイヤータブ
+        self.setupLayerTab()
+        self.tabs.addTab(self.layerTab, "レイヤー")
+
+        # プリセットタブ
+        self.setupPresetTab()
+        self.tabs.addTab(self.presetTab, "プリセット")
+
         layout.addWidget(self.tabs)
         self.setLayout(layout)
+
+        self.refreshLayerList()
+        self.refreshChartInfo()
 
     @staticmethod
     def _scrollable(layout) -> QScrollArea:
@@ -107,7 +135,35 @@ class DetailsViewWidget(QWidget):
         layout.addWidget(laneLabel)
         layout.addWidget(self.laneDivisionCombo)
 
+        # 小節へ移動
+        gotoLabel = QLabel("小節へ移動")
+        gotoRow = QHBoxLayout()
+        self.gotoMeasureSpin = QSpinBox()
+        self.gotoMeasureSpin.setRange(1, 9999)
+        self.gotoMeasureSpin.setValue(1)
+        self.gotoMeasureButton = QPushButton("移動")
+        self.gotoMeasureButton.clicked.connect(self.onGotoMeasureClicked)
+        gotoRow.addWidget(self.gotoMeasureSpin)
+        gotoRow.addWidget(self.gotoMeasureButton)
+        layout.addWidget(gotoLabel)
+        layout.addLayout(gotoRow)
+
+        # タイムライン速度
+        speedLabel = QLabel("タイムライン速度")
+        self.speedCombo = QComboBox()
+        for speed in (0.25, 0.5, 0.75, 1.0):
+            self.speedCombo.addItem(f"{int(speed * 100)}%", speed)
+        self.speedCombo.activated.connect(self.onSpeedComboActivated)
+        layout.addWidget(speedLabel)
+        layout.addWidget(self.speedCombo)
+
         self.viewTab = self._scrollable(layout)
+
+    def onGotoMeasureClicked(self):
+        self.gotoMeasureRequested.emit(self.gotoMeasureSpin.value())
+
+    def onSpeedComboActivated(self, index: int):
+        self.speedChanged.emit(self.speedCombo.itemData(index))
 
     def onZoomChanged(self, value: float):
         self.zoomChanged.emit(value)
@@ -132,6 +188,229 @@ class DetailsViewWidget(QWidget):
                 combo.blockSignals(True)
                 combo.setCurrentIndex(index)
                 combo.blockSignals(False)
+
+    def setupLayerTab(self):
+        layout = QVBoxLayout()
+        layout.setAlignment(Qt.AlignmentFlag.AlignTop)
+
+        # 他レイヤーのノーツ表示モード
+        otherLabel = QLabel("他レイヤーのノーツ")
+        self.otherLayerModeCombo = QComboBox()
+        # True: すべて表示（薄く） / False: 選択レイヤーのみ
+        self.otherLayerModeCombo.addItem("すべて表示（薄く）", True)
+        self.otherLayerModeCombo.addItem("選択レイヤーのみ", False)
+        self.otherLayerModeCombo.activated.connect(self.onOtherLayerModeChanged)
+        layout.addWidget(otherLabel)
+        layout.addWidget(self.otherLayerModeCombo)
+
+        # レイヤー一覧（クリックで選択）
+        layout.addWidget(QLabel("レイヤー（クリックで選択）"))
+        self.layerList = QListWidget()
+        self.layerList.itemSelectionChanged.connect(self.onLayerSelectionChanged)
+        layout.addWidget(self.layerList)
+
+        # 名前変更
+        nameRow = QHBoxLayout()
+        self.layerNameEdit = QLineEdit()
+        self.layerNameEdit.setPlaceholderText("レイヤー名")
+        self.layerNameEdit.editingFinished.connect(self.onLayerRename)
+        self.renameLayerButton = QPushButton("名前を変更")
+        self.renameLayerButton.clicked.connect(self.onLayerRename)
+        nameRow.addWidget(self.layerNameEdit)
+        nameRow.addWidget(self.renameLayerButton)
+        layout.addLayout(nameRow)
+
+        # 追加・削除
+        buttonRow = QHBoxLayout()
+        self.addLayerButton = QPushButton("追加")
+        self.addLayerButton.clicked.connect(self.onAddLayer)
+        self.removeLayerButton = QPushButton("削除")
+        self.removeLayerButton.clicked.connect(self.onRemoveLayer)
+        buttonRow.addWidget(self.addLayerButton)
+        buttonRow.addWidget(self.removeLayerButton)
+        layout.addLayout(buttonRow)
+
+        # 表示・ロック
+        stateRow = QHBoxLayout()
+        self.toggleHiddenButton = QPushButton("表示中")
+        self.toggleHiddenButton.clicked.connect(self.onToggleLayerHidden)
+        self.toggleLockedButton = QPushButton("ロック無し")
+        self.toggleLockedButton.clicked.connect(self.onToggleLayerLocked)
+        stateRow.addWidget(self.toggleHiddenButton)
+        stateRow.addWidget(self.toggleLockedButton)
+        layout.addLayout(stateRow)
+
+        # ハイスピード補完
+        self.interpolateHiSpeedButton = QPushButton("ハイスピード補完")
+        self.interpolateHiSpeedButton.clicked.connect(
+            self.interpolateHiSpeedRequested.emit
+        )
+        layout.addWidget(self.interpolateHiSpeedButton)
+
+        self.layerTab = self._scrollable(layout)
+
+    # --- レイヤー操作 ---
+    def refreshLayerList(self):
+        """レイヤー一覧をチャートの状態で更新し、アクティブを選択する"""
+        self.layerList.blockSignals(True)
+        self.layerList.clear()
+        for layer in self.editing.chart.layers:
+            label = layer.name or (
+                "Default" if layer.id == 0 else f"レイヤー{layer.id}"
+            )
+            flags = []
+            if layer.hidden:
+                flags.append("非表示")
+            if layer.locked:
+                flags.append("ロック")
+            suffix = f"  [{'/'.join(flags)}]" if flags else ""
+            self.layerList.addItem(f"{label}  (id={layer.id}){suffix}")
+        for i, layer in enumerate(self.editing.chart.layers):
+            if layer.id == self.editing.activeLayerId:
+                self.layerList.setCurrentRow(i)
+                break
+        self.layerList.blockSignals(False)
+        self._refreshLayerControls()
+
+    def _selectedLayer(self):
+        row = self.layerList.currentRow()
+        layers = self.editing.chart.layers
+        if 0 <= row < len(layers):
+            return layers[row]
+        return None
+
+    def _refreshLayerControls(self):
+        layer = self._selectedLayer()
+        has = layer is not None
+        self.layerNameEdit.setEnabled(has)
+        self.renameLayerButton.setEnabled(has)
+        self.removeLayerButton.setEnabled(has and len(self.editing.chart.layers) > 1)
+        self.toggleHiddenButton.setEnabled(has)
+        self.toggleLockedButton.setEnabled(has)
+        if has:
+            self.layerNameEdit.blockSignals(True)
+            self.layerNameEdit.setText(layer.name)
+            self.layerNameEdit.blockSignals(False)
+            self.toggleHiddenButton.setText("非表示中" if layer.hidden else "表示中")
+            self.toggleLockedButton.setText(
+                "ロック中" if layer.locked else "ロック無し"
+            )
+
+    def onToggleLayerHidden(self):
+        layer = self._selectedLayer()
+        if layer is None:
+            return
+        layer.hidden = not layer.hidden
+        self.refreshLayerList()
+        self.chartChanged.emit()
+
+    def onToggleLayerLocked(self):
+        layer = self._selectedLayer()
+        if layer is None:
+            return
+        layer.locked = not layer.locked
+        self.refreshLayerList()
+        self.chartChanged.emit()
+
+    def onLayerSelectionChanged(self):
+        layer = self._selectedLayer()
+        if layer is not None:
+            self.editing.setActiveLayer(layer.id)
+        self._refreshLayerControls()
+        self.chartChanged.emit()
+
+    def onAddLayer(self):
+        self.editing.addLayer()
+        self.refreshLayerList()
+        self.chartChanged.emit()
+
+    def onRemoveLayer(self):
+        layer = self._selectedLayer()
+        if layer is None:
+            return
+        if self.editing.removeLayer(layer.id):
+            self.refreshLayerList()
+            self.chartChanged.emit()
+
+    def onLayerRename(self):
+        layer = self._selectedLayer()
+        if layer is None:
+            return
+        name = self.layerNameEdit.text().strip()
+        if not name:
+            name = "Default" if layer.id == 0 else f"レイヤー{layer.id}"
+        self.editing.renameLayer(layer.id, name)
+        self.refreshLayerList()
+        self.chartChanged.emit()
+
+    def onOtherLayerModeChanged(self, index: int):
+        show = bool(self.otherLayerModeCombo.itemData(index))
+        self.otherLayerModeChanged.emit(show)
+
+    def setupPresetTab(self):
+        layout = QVBoxLayout()
+        layout.setAlignment(Qt.AlignmentFlag.AlignTop)
+
+        layout.addWidget(QLabel("選択ノーツをパターンとして保存・再利用します"))
+
+        # 登録
+        nameRow = QHBoxLayout()
+        self.presetNameEdit = QLineEdit()
+        self.presetNameEdit.setPlaceholderText("プリセット名")
+        nameRow.addWidget(self.presetNameEdit)
+        self.savePresetButton = QPushButton("登録")
+        self.savePresetButton.clicked.connect(self.onSavePreset)
+        nameRow.addWidget(self.savePresetButton)
+        layout.addLayout(nameRow)
+
+        # 一覧
+        layout.addWidget(QLabel("プリセット一覧（クリックで選択）"))
+        self.presetList = QListWidget()
+        self.presetList.itemDoubleClicked.connect(self.onApplyPreset)
+        layout.addWidget(self.presetList)
+
+        # 配置・削除
+        buttonRow = QHBoxLayout()
+        self.applyPresetButton = QPushButton("現在の位置に配置")
+        self.applyPresetButton.clicked.connect(self.onApplyPreset)
+        self.removePresetButton = QPushButton("削除")
+        self.removePresetButton.clicked.connect(self.onRemovePreset)
+        buttonRow.addWidget(self.applyPresetButton)
+        buttonRow.addWidget(self.removePresetButton)
+        layout.addLayout(buttonRow)
+
+        self.presetTab = self._scrollable(layout)
+        self.refreshPresetList()
+
+    def refreshPresetList(self):
+        self.presetList.clear()
+        for preset in Presets.loadPresets():
+            label = preset.get("name") or "(無題)"
+            count = len(preset.get("notes", []))
+            self.presetList.addItem(f"{label}  ({count}ノーツ)")
+
+    def _selectedPresetIndex(self) -> int:
+        return self.presetList.currentRow()
+
+    def onSavePreset(self):
+        name = self.presetNameEdit.text().strip()
+        if not name:
+            name = f"プリセット{len(Presets.loadPresets()) + 1}"
+        self.savePresetRequested.emit(name)
+        self.presetNameEdit.clear()
+        self.refreshPresetList()
+
+    def onApplyPreset(self, *args):
+        index = self._selectedPresetIndex()
+        presets = Presets.loadPresets()
+        if 0 <= index < len(presets):
+            self.applyPresetRequested.emit(presets[index]["notes"])
+
+    def onRemovePreset(self):
+        index = self._selectedPresetIndex()
+        if index >= 0:
+            Presets.removePreset(index)
+            self.refreshPresetList()
 
     def setupChartTab(self):
         layout = QVBoxLayout()
@@ -199,6 +478,29 @@ class DetailsViewWidget(QWidget):
 
         self.chartTab = self._scrollable(layout)
 
+    def refreshChartInfo(self):
+        """譜面プロパティ欄を現在のチャート内容で更新する（読込時・起動時に呼ぶ）"""
+        chart = self.editing.chart
+        for widget, value in (
+            (self.songId, chart.id),
+            (self.difficultyMajor, chart.difficulty.major),
+            (self.difficultyMinor, chart.difficulty.minor),
+            (self.offset, chart.offset),
+        ):
+            widget.blockSignals(True)
+            if isinstance(widget, QLineEdit):
+                widget.setText(value)
+            else:
+                widget.setValue(value)
+            widget.blockSignals(False)
+
+        self.difficultyType.blockSignals(True)
+        index = next(
+            (i for i, d in enumerate(Difficulty) if d == chart.difficultyType), 0
+        )
+        self.difficultyType.setCurrentIndex(index)
+        self.difficultyType.blockSignals(False)
+
     def setupNoteTab(self):
         layout = QVBoxLayout()
         layout.setAlignment(Qt.AlignmentFlag.AlignTop)
@@ -240,6 +542,13 @@ class DetailsViewWidget(QWidget):
         layout.addWidget(widthLabel)
         layout.addWidget(self.widthSpin)
 
+        # 所属レイヤー（選択ノーツのレイヤーを変更）
+        self.noteLayerLabel = QLabel("所属レイヤー")
+        self.noteLayerCombo = QComboBox()
+        self.noteLayerCombo.activated.connect(self.onNoteLayerChanged)
+        layout.addWidget(self.noteLayerLabel)
+        layout.addWidget(self.noteLayerCombo)
+
         # トレース
         self.traceCheck = QCheckBox("トレース")
         self.traceCheck.toggled.connect(self.onTraceChanged)
@@ -264,6 +573,16 @@ class DetailsViewWidget(QWidget):
         self.curveTypeCombo.activated.connect(self.onCurveTypeChanged)
         layout.addWidget(curveTypeLabel)
         layout.addWidget(self.curveTypeCombo)
+
+        # 中間点の種類（通常/不可視/無視）
+        self.stepTypeLabel = QLabel("中間点の種類")
+        self.stepTypeCombo = QComboBox()
+        self.stepTypeCombo.addItem("通常", LongNoteStepType.normal)
+        self.stepTypeCombo.addItem("不可視", LongNoteStepType.hidden)
+        self.stepTypeCombo.addItem("無視", LongNoteStepType.skip)
+        self.stepTypeCombo.activated.connect(self.onStepTypeChanged)
+        layout.addWidget(self.stepTypeLabel)
+        layout.addWidget(self.stepTypeCombo)
 
         # スカイノーツの付与/解除
         self.attachSkyButton = QPushButton("スカイノーツを付ける")
@@ -312,8 +631,10 @@ class DetailsViewWidget(QWidget):
             self.beatSpin,
             self.laneSpin,
             self.widthSpin,
+            self.noteLayerCombo,
             self.flickTypeCombo,
             self.curveTypeCombo,
+            self.stepTypeCombo,
             self.knotList,
         ):
             w.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
@@ -401,6 +722,29 @@ class DetailsViewWidget(QWidget):
             note.width = value
         self.chartChanged.emit()
 
+    def _refreshNoteLayerCombo(self, first=None):
+        """所属レイヤーコンボを現在のレイヤー一覧で更新し、first のレイヤーを選択"""
+        self.noteLayerCombo.blockSignals(True)
+        self.noteLayerCombo.clear()
+        for layer in self.editing.chart.layers:
+            label = layer.name or (
+                "Default" if layer.id == 0 else f"レイヤー{layer.id}"
+            )
+            self.noteLayerCombo.addItem(label, layer.id)
+        if first is not None:
+            index = self.noteLayerCombo.findData(first.layer)
+            if index >= 0:
+                self.noteLayerCombo.setCurrentIndex(index)
+        self.noteLayerCombo.blockSignals(False)
+
+    def onNoteLayerChanged(self, index: int):
+        layer_id = self.noteLayerCombo.itemData(index)
+        if layer_id is None:
+            return
+        for note in self.editing.selectedNotes:
+            note.layer = layer_id
+        self.chartChanged.emit()
+
     def _containingLongNote(self, note):
         return next(
             (ln for ln in self.editing.chart.longNotes if note.id in ln.steps),
@@ -437,16 +781,20 @@ class DetailsViewWidget(QWidget):
 
     def onCurveTypeChanged(self, index: int):
         curve = self.curveTypeCombo.itemData(index)
-        # 選択中のロングノーツの始点ノーツのcurveTypeを変更
-        selectedIds = {n.id for n in self.editing.selectedNotes}
-        for longNote in self.editing.chart.longNotes:
-            if longNote.steps and longNote.steps[0] in selectedIds:
-                startNote = next(
-                    (n for n in self.editing.chart.notes if n.id == longNote.steps[0]),
-                    None,
-                )
-                if startNote:
-                    startNote.curveType = curve
+        # 選択中のロングノーツのステップ（始点・中間点）のcurveTypeを変更。
+        # 各ステップのcurveTypeは「そのステップから次ステップへの区間」に適用される
+        # （MMWのdrawHoldCurveがstart.easeを使うのと同じ）。
+        for note in self.editing.selectedNotes:
+            if self._containingLongNote(note) is not None:
+                note.curveType = curve
+        self.chartChanged.emit()
+
+    def onStepTypeChanged(self, index: int):
+        step_type = self.stepTypeCombo.itemData(index)
+        # 選択中のロングノーツ中間点（コネクター）の種類を変更
+        for note in self.editing.selectedNotes:
+            if self._isConnector(note):
+                note.longNoteStep = step_type
         self.chartChanged.emit()
 
     def updateNoteInfo(self):
@@ -454,6 +802,7 @@ class DetailsViewWidget(QWidget):
         selected = self.editing.selectedNotes
         if not selected:
             self.noteInfoLabel.setText("ノーツを選択してください")
+            self._refreshNoteLayerCombo(None)
             self.setEnabledNoteControls(False)
             self.setNoteControlsVisible(False)
             return
@@ -463,6 +812,7 @@ class DetailsViewWidget(QWidget):
 
         # 先頭ノーツの値を表示（シグナルを止めて再帰を防ぐ）
         first = selected[0]
+        self._refreshNoteLayerCombo(first)
         for widget, value in (
             (self.beatSpin, first.beat),
             (self.laneSpin, first.lane),
@@ -523,6 +873,17 @@ class DetailsViewWidget(QWidget):
             self.noteInfoLabel.setText(f"選択中: {len(selected)}ノーツ")
             self.curveTypeCombo.setEnabled(hasSky)
 
+        # 中間点の種類（コネクター選択時のみ表示）
+        connectors = [n for n in selected if self._isConnector(n)]
+        showStepType = bool(connectors)
+        self.stepTypeLabel.setVisible(showStepType)
+        self.stepTypeCombo.setVisible(showStepType)
+        if connectors:
+            self.stepTypeCombo.blockSignals(True)
+            index = self.stepTypeCombo.findData(connectors[0].longNoteStep)
+            self.stepTypeCombo.setCurrentIndex(max(index, 0))
+            self.stepTypeCombo.blockSignals(False)
+
     def setNoteControlsVisible(self, visible: bool):
         for w in (
             self.beatLabel,
@@ -531,11 +892,15 @@ class DetailsViewWidget(QWidget):
             self.laneSpin,
             self.widthLabel,
             self.widthSpin,
+            self.noteLayerLabel,
+            self.noteLayerCombo,
             self.traceCheck,
             self.flickTypeLabel,
             self.flickTypeCombo,
             self.curveTypeLabel,
             self.curveTypeCombo,
+            self.stepTypeLabel,
+            self.stepTypeCombo,
             self.attachSkyButton,
             self.detachSkyButton,
             self.knotLabel,

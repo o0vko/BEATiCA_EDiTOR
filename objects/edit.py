@@ -2,8 +2,9 @@ from dataclasses import dataclass, field
 from enum import Enum
 from typing import Any, Literal
 
-from objects.chart import Chart
-from objects.note import LongNote, Note, NoteFlag, SkyNote
+from objects.chart import Chart, ensureLayers
+from objects.note import Change, Layer, LongNote, Note, NoteFlag, SkyNote
+from objects.types import FixedInteger
 
 ActionType = Literal[
     "note_place", "note_remove", "long_note_remove", "sky_place", "sky_remove"
@@ -63,6 +64,86 @@ class EditingChart:
     nextNoteId: int = field(init=False, default=0)
     # 編集中のスカイノーツの選択中knotインデックス
     selectedKnotIndex: int | None = None
+    # 現在編集中のアクティブレイヤーIDと、新規レイヤー作成用のID
+    activeLayerId: int = field(init=False, default=0)
+    nextLayerId: int = field(init=False, default=0)
+
+    # --- レイヤー操作 ---
+    def activeLayer(self) -> Layer | None:
+        """現在アクティブなレイヤーを返す（無ければ None）"""
+        return next(
+            (layer for layer in self.chart.layers if layer.id == self.activeLayerId),
+            None,
+        )
+
+    def activeLayerChanges(self) -> list[Change]:
+        """アクティブレイヤーの変更リスト（実体を返す。無ければ空リスト）"""
+        layer = self.activeLayer()
+        return layer.changes if layer is not None else []
+
+    def setActiveLayer(self, layer_id: int) -> None:
+        if any(layer.id == layer_id for layer in self.chart.layers):
+            self.activeLayerId = layer_id
+
+    def addLayer(self, name: str | None = None) -> Layer:
+        """新しいレイヤーを追加し、アクティブにする。
+
+        新しいレイヤーは現在のアクティブレイヤーの変更（小節線・BPM等）を
+        コピーして初期化する（空だと時間計算・描画が破綻するため）。
+        """
+        new_id = self.nextLayerId
+        self.nextLayerId += 1
+        if not name:
+            name = "Default" if new_id == 0 else f"レイヤー{new_id}"
+        changes = [
+            Change(
+                beat=c.beat,
+                bpm=c.bpm,
+                timeSignature=FixedInteger(
+                    major=c.timeSignature.major, minor=c.timeSignature.minor
+                ),
+                speedRate=c.speedRate,
+            )
+            for c in self.activeLayerChanges()
+        ]
+        if not changes:
+            changes.append(
+                Change(
+                    beat=0.0,
+                    bpm=120.0,
+                    timeSignature=FixedInteger(major=4, minor=4),
+                    speedRate=1.0,
+                )
+            )
+        layer = Layer(id=new_id, name=name, skyNote=0, changes=changes)
+        self.chart.layers.append(layer)
+        self.activeLayerId = new_id
+        return layer
+
+    def removeLayer(self, layer_id: int) -> bool:
+        """レイヤーを削除（最低1つは残す）。削除レイヤーのノーツは先頭へ移す"""
+        if len(self.chart.layers) <= 1:
+            return False
+        layer = next(
+            (layer for layer in self.chart.layers if layer.id == layer_id), None
+        )
+        if layer is None:
+            return False
+        self.chart.layers.remove(layer)
+        fallback = self.chart.layers[0].id
+        for note in self.chart.notes:
+            if note.layer == layer_id:
+                note.layer = fallback
+        if self.activeLayerId == layer_id:
+            self.activeLayerId = fallback
+        return True
+
+    def renameLayer(self, layer_id: int, name: str) -> None:
+        layer = next(
+            (layer for layer in self.chart.layers if layer.id == layer_id), None
+        )
+        if layer is not None:
+            layer.name = name
 
     def longNoteSkyNote(self, longNote: LongNote) -> SkyNote | None:
         """ロングノーツに紐づくSkyNoteを返す。
@@ -106,6 +187,11 @@ class EditingChart:
         return None, None
 
     def __post_init__(self):
+        ensureLayers(self.chart)
+        self.activeLayerId = self.chart.layers[0].id if self.chart.layers else 0
+        self.nextLayerId = (
+            max((layer.id for layer in self.chart.layers), default=-1) + 1
+        )
         self.nextNoteId = (
             max(
                 (note.id for note in self.chart.notes),
@@ -121,11 +207,14 @@ class EditingChart:
 
     def loadChart(self, chart: Chart):
         """譜面を読み込み、履歴と選択をリセット"""
+        ensureLayers(chart)
         self.chart = chart
         self.selectedNotes = []
         self.actions.clear()
         self.actionsRev.clear()
         self.selectedKnotIndex = None
+        self.activeLayerId = chart.layers[0].id if chart.layers else 0
+        self.nextLayerId = max((layer.id for layer in chart.layers), default=-1) + 1
         self.nextNoteId = max((note.id for note in chart.notes), default=-1) + 1
 
     def undo(self):
