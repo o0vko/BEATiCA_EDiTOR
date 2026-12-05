@@ -272,8 +272,22 @@ class ChartViewWidget(QWidget):
         )
 
         oldHeight = self.height()
-        self.setMinimumSize(viewport.width(), height)
-        self.resize(viewport.width(), height)
+
+        # 横方向: レーン域（拡張分含む）+ 左右余白がビューポートに収まらなければ
+        # ウィジェットを広げて横スクロールさせる。収まる場合は従来通り。
+        side_margin = Const.NOTE_WIDTH * 2
+        needed_width = Const.NOTE_WIDTH * self._effectiveLaneCount() + side_margin * 2
+        width = max(viewport.width(), needed_width)
+
+        self.setMinimumSize(width, height)
+        self.resize(width, height)
+
+        # 初回のみ横位置を中央に合わせる（横スクロールが発生する時のみ。
+        # 以降はユーザーのスクロール位置を尊重）
+        if not getattr(self, "_horizontalCentered", False) and width > viewport.width():
+            self._horizontalCentered = True
+            hbar = self.scrollArea.horizontalScrollBar()
+            hbar.setValue(max(0, (width - viewport.width()) // 2))
 
         # 高さが変わった場合、シークバーの表示位置を維持するためスクロールを補正
         if oldHeight != height:
@@ -438,11 +452,11 @@ class ChartViewWidget(QWidget):
         return Const.LANE_COUNT + 2 * self._laneExtension()
 
     def _laneOrigin(self) -> float:
-        """レーン域（拡張分含む）の左端 X 座標。"""
-        if not (parent := self.parentWidget()):
+        """レーン域（拡張分含む）の左端 X 座標（ウィジェット幅基準）。"""
+        if not self.parentWidget():
             raise SystemError()
         total = Const.NOTE_WIDTH * self._effectiveLaneCount()
-        return (parent.width() / 2) - (total / 2)
+        return (self.width() / 2) - (total / 2)
 
     def _minLane(self) -> int:
         """配置可能な最小レーン（拡張分だけ負側へ）。"""
