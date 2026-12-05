@@ -210,11 +210,64 @@ def _install_buildtools_rc_workaround() -> None:
     BuildozerConfig._skip_update_workaround = True
 
 
+def _install_selective_qtlibs_workaround() -> None:
+    """Bundle only the Qt native libraries the app actually uses.
+
+    PySide6's p4a recipe copies the *entire* ``PySide6/Qt/lib`` directory
+    (``shutil.copytree``), so the APK ends up carrying ~80 MB of unused Qt
+    libraries (Quick, Qml, Designer, Pdf, ShaderTools, 3D, Graphs, Charts,
+    QuickControls2, ...).  The app only needs Core/Gui/Widgets/Multimedia.
+
+    Wrap ``create_recipe`` so that, right after it renders the recipe, the
+    ``copytree`` call is rewritten to copy only the needed Qt6 modules (plus
+    every non-Qt6 shared library, e.g. ``libc++_shared``/``libcrypto``, which
+    are kept as-is to avoid dropping a transitive dependency).
+    """
+    import deploy_lib.android.android_config as _ac
+
+    if getattr(_ac, "_beatica_selective_qtlibs", False):
+        return
+
+    original_create_recipe = _ac.create_recipe
+
+    def create_recipe(*args, **kwargs):
+        original_create_recipe(*args, **kwargs)
+        generated = kwargs.get("generated_files_path")
+        component = kwargs.get("component") or ""
+        if not generated or "PySide" not in component:
+            return
+        recipe_file = Path(generated) / "recipes" / component / "__init__.py"
+        try:
+            text = recipe_file.read_text(encoding="utf-8")
+        except OSError:
+            return
+        needle = (
+            "        shutil.copytree(lib_dir, "
+            "self.ctx.get_libs_dir(arch.arch), dirs_exist_ok=True)\n"
+        )
+        if needle not in text:
+            return
+        replacement = (
+            "        _keep = ('Core', 'Gui', 'Widgets', 'Multimedia')\n"
+            "        _dest = Path(self.ctx.get_libs_dir(arch.arch))\n"
+            "        for _f in lib_dir.iterdir():\n"
+            "            if not _f.name.startswith('libQt6') or any(\n"
+            "                _f.name.startswith('libQt6' + _m + '_') for _m in _keep\n"
+            "            ):\n"
+            "                shutil.copyfile(_f, _dest / _f.name)\n"
+        )
+        recipe_file.write_text(text.replace(needle, replacement), encoding="utf-8")
+
+    _ac.create_recipe = create_recipe
+    _ac._beatica_selective_qtlibs = True
+
+
 _install_workaround()
 _install_requirements_workaround()
 _install_include_exts_workaround()
 _install_orientation_workaround()
 _install_package_workaround()
 _install_buildtools_rc_workaround()
+_install_selective_qtlibs_workaround()
 
 runpy.run_path(str(scripts_dir / "android_deploy.py"), run_name="__main__")
