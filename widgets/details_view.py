@@ -476,6 +476,19 @@ class DetailsViewWidget(QWidget):
         layout.addWidget(offsetLabel)
         layout.addWidget(self.offset)
 
+        # 拡張レーン（両端に追加するレーン数。0で既定16レーン）
+        laneExtLabel = QLabel("拡張レーン (両端に追加)")
+        self.laneExtension = QSpinBox()
+        self.laneExtension.setRange(0, 64)
+        self.laneExtension.setValue(self.editing.chart.laneExtension)
+        self.laneExtension.setToolTip(
+            "両端に追加するレーン数。1で左右に1レーンずつ増える。"
+            "プロジェクトにのみ保存され、.bea には出力されない"
+        )
+        self.laneExtension.valueChanged.connect(self.onLaneExtensionChanged)
+        layout.addWidget(laneExtLabel)
+        layout.addWidget(self.laneExtension)
+
         self.chartTab = self._scrollable(layout)
 
     def refreshChartInfo(self):
@@ -486,6 +499,7 @@ class DetailsViewWidget(QWidget):
             (self.difficultyMajor, chart.difficulty.major),
             (self.difficultyMinor, chart.difficulty.minor),
             (self.offset, chart.offset),
+            (self.laneExtension, chart.laneExtension),
         ):
             widget.blockSignals(True)
             if isinstance(widget, QLineEdit):
@@ -777,6 +791,10 @@ class DetailsViewWidget(QWidget):
 
     def onOffsetChanged(self, value: float):
         self.editing.chart.offset = value
+        self.chartChanged.emit()
+
+    def onLaneExtensionChanged(self, value: int):
+        self.editing.chart.laneExtension = int(value)
         self.chartChanged.emit()
 
     def onCurveTypeChanged(self, index: int):

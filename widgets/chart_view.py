@@ -429,13 +429,37 @@ class ChartViewWidget(QWidget):
 
         return 0.0
 
-    def getLaneFromXPoint(self, point: float) -> float:
+    def _laneExtension(self) -> int:
+        """拡張レーン数（両端に追加するレーン数）。0で既定。"""
+        return max(0, int(getattr(self.editing.chart, "laneExtension", 0)))
+
+    def _effectiveLaneCount(self) -> int:
+        """拡張分を含めた総レーン数。"""
+        return Const.LANE_COUNT + 2 * self._laneExtension()
+
+    def _laneOrigin(self) -> float:
+        """レーン域（拡張分含む）の左端 X 座標。"""
         if not (parent := self.parentWidget()):
             raise SystemError()
+        total = Const.NOTE_WIDTH * self._effectiveLaneCount()
+        return (parent.width() / 2) - (total / 2)
 
-        center = (parent.width() / 2) - (Const.NOTE_WIDTH * (Const.LANE_COUNT / 2))
+    def _minLane(self) -> int:
+        """配置可能な最小レーン（拡張分だけ負側へ）。"""
+        return -self._laneExtension()
 
-        return (point - center) / Const.NOTE_WIDTH
+    def _maxLane(self) -> int:
+        """配置可能な最大レーン（拡張分だけ正側へ）。"""
+        return Const.LANE_COUNT - 1 + self._laneExtension()
+
+    def getLaneFromXPoint(self, point: float) -> float:
+        if not self.parentWidget():
+            raise SystemError()
+
+        ext = self._laneExtension()
+        origin = self._laneOrigin()
+
+        return (point - origin) / Const.NOTE_WIDTH - ext
 
     def onResized(self, pos: int, index: int):
         self.syncWidth()
@@ -1157,7 +1181,7 @@ class ChartViewWidget(QWidget):
         elif self.editing.editMode == EditMode.EVENT:
             lane = math.floor(self.getLaneFromXPoint(event.x()))
 
-            if 0 <= lane <= Const.LANE_COUNT - 1:
+            if self._minLane() <= lane <= self._maxLane():
                 beat = self.getBeatFromYPoint(event.y())
                 beat = self.snapBeat(beat)
 
@@ -1176,7 +1200,7 @@ class ChartViewWidget(QWidget):
             noteWidth = 4.0
             lane = self.laneFromPos(event, noteWidth, noSnap)
 
-            if 0 <= lane <= Const.LANE_COUNT - 1:
+            if self._minLane() <= lane <= self._maxLane():
                 beat = self.getBeatFromYPoint(event.y())
                 beat = beat if noSnap else self.snapBeat(beat)
 
@@ -1209,7 +1233,8 @@ class ChartViewWidget(QWidget):
         """カーソル位置をノーツの中心に置くためのレーンを求める"""
         rawLane = self.getLaneFromXPoint(pos.x()) - noteWidth / 2
         lane = rawLane if noSnap else self.snapLane(rawLane)
-        return max(0, min(Const.LANE_COUNT - noteWidth, lane))
+        maxLane = Const.LANE_COUNT + self._laneExtension() - noteWidth
+        return max(self._minLane(), min(maxLane, lane))
 
     def placeNoteWithResize(
         self,
@@ -1416,7 +1441,7 @@ class ChartViewWidget(QWidget):
         else:
             beat = self.snapBeat(anchorBeat)
 
-        lane = max(0, min(Const.LANE_COUNT - 1, anchorLane))
+        lane = max(self._minLane(), min(self._maxLane(), anchorLane))
         skyNote.floatings.append(SkyNoteFloating(beat=beat, lane=lane, positionY=0.0))
         skyNote.floatings.sort(key=lambda f: f.beat)
         self.editing.selectedKnotIndex = next(
@@ -1600,7 +1625,7 @@ class ChartViewWidget(QWidget):
                 knot.beat = rawBeat if noSnap else self.snapBeat(rawBeat)
                 rawLane = self.getLaneFromXPoint(event.pos().x())
                 lane = rawLane if noSnap else self.snapLane(rawLane)
-                knot.lane = max(0, min(Const.LANE_COUNT - 1, lane))
+                knot.lane = max(self._minLane(), min(self._maxLane(), lane))
                 self.skyKnotsChanged.emit()
                 self.update()
                 return
@@ -1640,7 +1665,7 @@ class ChartViewWidget(QWidget):
                 newX = self.resizeStartX + deltaX
                 rawLane = self.getLaneFromXPoint(newX)
                 newLane = rawLane if noSnap else self.snapLane(rawLane)
-                newLane = max(0, min(Const.LANE_COUNT - 1, newLane))
+                newLane = max(self._minLane(), min(self._maxLane(), newLane))
                 widthChange = self.resizeStartLane - newLane
                 newWidth = self.resizeStartWidth + widthChange
                 if Const.DEBUG_HITBOX:
@@ -1655,7 +1680,10 @@ class ChartViewWidget(QWidget):
                 newRightX = self.resizeStartX + deltaX
                 rawRightLane = self.getLaneFromXPoint(newRightX)
                 newRightLane = rawRightLane if noSnap else self.snapLane(rawRightLane)
-                newRightLane = max(note.lane, min(Const.LANE_COUNT, newRightLane))
+                newRightLane = max(
+                    note.lane,
+                    min(Const.LANE_COUNT + self._laneExtension(), newRightLane),
+                )
                 newWidth = newRightLane - note.lane
                 if Const.DEBUG_HITBOX:
                     print(
@@ -1728,7 +1756,9 @@ class ChartViewWidget(QWidget):
                     note.beat = self.dragStartBeats[note.id] + snappedDeltaBeat
                     newLane = self.dragStartLanes[note.id] + snappedDeltaLane
                     # 幅分を考慮して右端がレーンをはみ出さないようにクランプ
-                    maxLane = Const.LANE_COUNT - max(1, note.width)
+                    maxLane = (
+                        Const.LANE_COUNT + self._laneExtension() - max(1, note.width)
+                    )
                     note.lane = max(
                         0,
                         min(
@@ -1756,9 +1786,9 @@ class ChartViewWidget(QWidget):
             lane = self.laneFromPos(pos, 4.0)
         else:
             lane = self.snapLane(self.getLaneFromXPoint(pos.x()))
-            lane = max(0, min(Const.LANE_COUNT - 1, lane))
+            lane = max(self._minLane(), min(self._maxLane(), lane))
 
-        if 0 <= lane <= Const.LANE_COUNT - 1:
+        if self._minLane() <= lane <= self._maxLane():
             beat = self.getBeatFromYPoint(pos.y())
             beat = self.snapBeat(beat)
 
@@ -2083,7 +2113,9 @@ class ChartViewWidget(QWidget):
         self.pasteOffsetLane = 0.0
         # プレビュー位置を現在のカーソル（無ければ再生位置）に合わせる
         self.hoverBeat = self.snapBeat(self.pasteOffsetBeat)
-        self.hoverLane = max(0, min(Const.LANE_COUNT - 1, round(self.pasteAnchorLane)))
+        self.hoverLane = max(
+            self._minLane(), min(self._maxLane(), round(self.pasteAnchorLane))
+        )
         self.clearHoverPreviewKeepPaste()
         self.pasteModeChanged.emit(True)
         self.update()
@@ -2105,7 +2137,7 @@ class ChartViewWidget(QWidget):
         self.pasteOffsetBeat = beat - self.pasteAnchorBeat
         self.pasteOffsetLane = lane - self.pasteAnchorLane
         self.hoverBeat = beat
-        self.hoverLane = max(0, min(Const.LANE_COUNT - 1, lane))
+        self.hoverLane = max(self._minLane(), min(self._maxLane(), lane))
         self.update()
 
     def confirmPaste(self):
@@ -2117,7 +2149,7 @@ class ChartViewWidget(QWidget):
             newId = self.editing.nextNoteId
             self.editing.nextNoteId += 1
             lane = item["lane"] + self.pasteOffsetLane
-            maxLane = Const.LANE_COUNT - max(1, item["width"])
+            maxLane = Const.LANE_COUNT + self._laneExtension() - max(1, item["width"])
             lane = max(0, min(maxLane, lane))
             note = Note(
                 id=newId,
@@ -2425,7 +2457,7 @@ class ChartViewWidget(QWidget):
         """ロングノーツの台形クリックで支点（コネクター）を追加"""
         # クリック位置の beat/lane を計算（カーソルがノーツ中心に来るように）
         lane = math.floor(self.laneFromPos(pos, 4.0, noSnap))
-        if not (0 <= lane <= Const.LANE_COUNT - 1):
+        if not (self._minLane() <= lane <= self._maxLane()):
             return
 
         beat = self.getBeatFromYPoint(pos.y())
@@ -2489,7 +2521,7 @@ class ChartViewWidget(QWidget):
             laneRatio = max(0.0, min(1.0, laneRatio))
             rawInsertLane = startNote.lane + laneRatio * (endNote.lane - startNote.lane)
             insertLane = rawInsertLane if noSnap else self.snapLane(rawInsertLane)
-            insertLane = max(0, min(Const.LANE_COUNT - 1, insertLane))
+            insertLane = max(self._minLane(), min(self._maxLane(), insertLane))
 
             # 既に同じ位置にノーツがあるかチェック
             existing = next(
@@ -2535,12 +2567,13 @@ class ChartViewWidget(QWidget):
             break
 
     def getXPointFromLane(self, lane: float) -> float:
-        if not (parent := self.parentWidget()):
+        if not self.parentWidget():
             raise SystemError()
 
-        center = (parent.width() / 2) - (Const.NOTE_WIDTH * (Const.LANE_COUNT / 2))
+        ext = self._laneExtension()
+        origin = self._laneOrigin()
 
-        return center + lane * Const.NOTE_WIDTH
+        return origin + (lane + ext) * Const.NOTE_WIDTH
 
     def drawWaveform(self, painter: QPainter, center: float, rect: QRect):
         peaks = self.waveformPeaks
@@ -2548,7 +2581,7 @@ class ChartViewWidget(QWidget):
         if not peaks:
             return
 
-        laneWidth = Const.NOTE_WIDTH * Const.LANE_COUNT
+        laneWidth = Const.NOTE_WIDTH * self._effectiveLaneCount()
         laneCenter = center + laneWidth / 2
         maxHalfWidth = laneWidth / 2 - 2
 
@@ -2583,17 +2616,20 @@ class ChartViewWidget(QWidget):
         painter.drawPolygon(QPolygonF(leftPoints + rightPoints[::-1]))
 
     def drawLane(self, painter: QPainter, center: float):
-        totalWidth = Const.NOTE_WIDTH * Const.LANE_COUNT
+        ext = self._laneExtension()
         division = max(1, self.laneDivision)
-        for i in range(division + 1):
-            isOdd = i % 2 != 0
+        # 基本16レーンあたりの区切り幅に合わせ、拡張分も同じ密度で線を引く
+        step = Const.LANE_COUNT / division
+        lane = math.ceil(self._minLane() / step) * step
+        while lane <= Const.LANE_COUNT + ext + 1e-6:
+            isOdd = round(lane / step) % 2 != 0
             if isOdd:
                 painter.setPen(QPen(QColor("#888"), 1))
             else:
                 painter.setPen(QPen(QColor("#ddd"), 1))
-
-            point = round(center + totalWidth * i / division)
+            point = round(center + (lane + ext) * Const.NOTE_WIDTH)
             painter.drawLine(point, 0, point, self.height())
+            lane += step
 
     def drawBeatLine(self, painter: QPainter):
         visibleRect = self.visibleRegion().boundingRect()
@@ -3168,7 +3204,7 @@ class ChartViewWidget(QWidget):
     def drawSeek(self, painter: QPainter, center: float):
         y = round(self.getYPointFromTime(self.smoothTime))
         leftX = round(center)
-        rightX = round(center + Const.NOTE_WIDTH * Const.LANE_COUNT)
+        rightX = round(center + Const.NOTE_WIDTH * self._effectiveLaneCount())
 
         painter.save()
         painter.setRenderHint(QPainter.RenderHint.Antialiasing, False)
@@ -3260,7 +3296,7 @@ class ChartViewWidget(QWidget):
         # 背景を黒で塗りつぶす
         painter.fillRect(self.rect(), QColor("#000"))
 
-        center = (parent.width() / 2) - (Const.NOTE_WIDTH * (Const.LANE_COUNT / 2))
+        center = self._laneOrigin()
         self.drawWaveform(painter, center, event.rect())
         self.drawLane(painter, center)
         self.drawBeatLine(painter)
@@ -3466,7 +3502,7 @@ class ChartViewWidget(QWidget):
         for item in self.pasteData:
             beat = item["beat"] + self.pasteOffsetBeat
             lane = item["lane"] + self.pasteOffsetLane
-            maxLane = Const.LANE_COUNT - max(1, item["width"])
+            maxLane = Const.LANE_COUNT + self._laneExtension() - max(1, item["width"])
             lane = max(0, min(maxLane, lane))
             noteWidth = max(1, item["width"]) * Const.NOTE_WIDTH
             rect = QRect(

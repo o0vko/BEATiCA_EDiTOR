@@ -24,6 +24,9 @@ class Chart:
     longNotes: list[LongNote] = field(default_factory=list)
     skyNotes: list[SkyNote] = field(default_factory=list)
     layers: list[Layer] = field(default_factory=list)
+    # 拡張レーン: 両端に追加するレーン数（0で既定の16レーン）。
+    # エディタ専用で .beaproj にのみ保存し、.bea には出力しない。
+    laneExtension: int = 0
 
     def export(self, path: Path):
         # 読み込み側が version で分岐できるよう、書き込みも serialize に集約する

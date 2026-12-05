@@ -59,6 +59,7 @@ def chartToDict(chart: Chart) -> dict:
         "difficultyType": chart.difficultyType.name,
         "difficulty": _fixedDict(chart.difficulty),
         "offset": chart.offset,
+        "laneExtension": chart.laneExtension,
         "notes": [
             {
                 "id": n.id,
@@ -157,6 +158,7 @@ def chartFromDict(d: dict) -> Chart:
         difficultyType=Difficulty[d["difficultyType"]],
         difficulty=_fixed(d["difficulty"]),
         offset=d["offset"],
+        laneExtension=int(d.get("laneExtension", 0)),
         notes=[
             Note(
                 id=n["id"],
