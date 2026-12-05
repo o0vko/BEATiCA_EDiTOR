@@ -177,37 +177,37 @@ def _install_package_workaround() -> None:
 
 
 def _install_buildtools_rc_workaround() -> None:
-    """Exclude release-candidate build-tools from buildozer's selection.
+    """Stop buildozer from upgrading build-tools to a removed RC.
 
     buildozer 1.6.0 picks the highest available build-tools version with
     ``sorted(...)[-1]`` and does not filter out release candidates.  When the
     newest entry in the SDK repository is an ``*rc1`` build that Google has
     since removed, ``sdkmanager install build-tools;<ver>`` fails with
-    "Failed to find package" and aborts the whole build.  pyside6's own
-    ``find_latest_buildtools_version`` already drops ``rc`` versions; mirror
-    that here so buildozer settles on the newest stable build-tools.
+    "Failed to find package" and aborts the whole build.
+
+    buildozer runs as a subprocess (``python -m buildozer``), so patching the
+    ``TargetAndroid`` class in this process has no effect.  Instead set
+    ``android.skip_update = True`` in the generated spec: the CI workflow
+    already pre-installs every required component (platform-tools,
+    platforms;android-35, build-tools;35.0.0 and the NDK), so buildozer can
+    safely skip its own SDK update and use the installed build-tools.
     """
-    try:
-        from buildozer.targets.android import TargetAndroid
-    except Exception:  # noqa: BLE001 - buildozer not importable yet
-        return
-    if getattr(TargetAndroid, "_beatica_rc_workaround", False):
+    if getattr(BuildozerConfig, "_skip_update_workaround", False):
         return
 
-    original_list = TargetAndroid._android_list_build_tools_versions
+    original_init = BuildozerConfig.__init__
 
-    def _android_list_build_tools_versions(self):
-        versions = original_list(self)
-        # packaging.version.Version renders an rc as e.g. "38.0.0rc1".
-        stable = [v for v in versions if "rc" not in str(v)]
-        # If every candidate is an rc (unlikely), fall back to the full list so
-        # behaviour is unchanged rather than empty.
-        return stable or versions
+    def __init__(self, *args, **kwargs):
+        original_init(self, *args, **kwargs)
+        # buildozer の SDK 自動更新を抑止し、削除済み RC の
+        # build-tools を取得しようとして失敗するのを防ぐ。
+        self.set_value("app", "android.skip_update", "True")
+        # BuildozerConfig writes the spec file at the end of __init__; rewrite
+        # it so the flag reaches the buildozer subprocess.
+        self.update_config()
 
-    TargetAndroid._android_list_build_tools_versions = (
-        _android_list_build_tools_versions
-    )
-    TargetAndroid._beatica_rc_workaround = True
+    BuildozerConfig.__init__ = __init__
+    BuildozerConfig._skip_update_workaround = True
 
 
 _install_workaround()
