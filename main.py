@@ -10,19 +10,16 @@ from etc import diagnostics
 diagnostics.install()
 
 import PySide6
-from PySide6.QtCore import QFile, QFileInfo, QPoint, QSettings, QSize, Qt, QTimer, QUrl
+from PySide6.QtCore import QFile, QFileInfo, QSettings, QSize, Qt, QTimer, QUrl
 from PySide6.QtGui import QAction, QActionGroup, QColor, QIcon, QKeyEvent, QPalette
 from PySide6.QtWidgets import (
     QApplication,
     QFrame,
-    QGridLayout,
     QHBoxLayout,
     QMainWindow,
     QMenu,
     QMessageBox,
     QPushButton,
-    QScrollArea,
-    QSplitter,
     QTabWidget,
     QToolBar,
     QVBoxLayout,
@@ -37,11 +34,9 @@ from objects.edit import EditingChart, EditMode
 from objects.note import Change, Layer
 from objects.serialize import loadProject, saveBinary, saveProject
 from objects.types import FixedInteger
-from widgets.chart_view import ChartViewWidget
-from widgets.details_view import DetailsViewWidget
 from widgets.file_dialogs import FileDialogController
-from widgets.front_view import FrontViewWidget
 from widgets.settings_view import SettingsDialog, applySavedAudioSettings
+from widgets.timeline_tab import TimelineTab
 
 ICON_SIZES = {"small": 20, "medium": 32, "large": 48}
 
@@ -193,43 +188,48 @@ class MainWindow(QMainWindow):
         editMenu.addAction(settingsAction)
 
         # 選択/クリップボード/モードに応じて有効・無効を更新
-        self.chartAreaCanvas.noteSelectionChanged.connect(self.updateEditActions)
-        self.chartAreaCanvas.clipboardChanged.connect(self.updateEditActions)
+        # （各タイムラインタブ生成時にキャンバスごとに接続する）
 
-        # 表示（ウィンドウのオンオフ）
+        # 表示
         viewMenu = QMenu("表示", self)
         menubar.addMenu(viewMenu)
-        self.chartToggle = QAction("チャート", self)
-        self.chartToggle.setCheckable(True)
-        self.chartToggle.setChecked(True)
-        self.chartToggle.toggled.connect(
-            lambda v: self.onViewToggled(self.chartScrollArea, v)
-        )
-        viewMenu.addAction(self.chartToggle)
-        # 正面図はモバイル（タブ無し）では不要なので表示メニューに含めない
-        if self.uiType != "mobile":
-            self.frontToggle = QAction("正面図", self)
-            self.frontToggle.setCheckable(True)
-            self.frontToggle.setChecked(True)
-            self.frontToggle.toggled.connect(
-                lambda v: self.onViewToggled(self.frontViewScrollArea, v)
-            )
-            viewMenu.addAction(self.frontToggle)
-        self.detailsToggle = QAction("詳細", self)
-        self.detailsToggle.setCheckable(True)
-        self.detailsToggle.setChecked(True)
-        self.detailsToggle.toggled.connect(
-            lambda v: self.onViewToggled(self.detailsView, v)
-        )
-        viewMenu.addAction(self.detailsToggle)
+        self._viewMenuActions: dict[object, QAction] = {}
+        if self.uiType == "mobile":
+            # モバイル: 内側タブの切替（正面図はメニューに含めない）
+            viewActionGroup = QActionGroup(self)
+            viewActionGroup.setExclusive(True)
+            for index, label in (
+                (0, "タイムライン"),
+                (2, "詳細"),
+            ):
+                action = QAction(label, self)
+                action.setCheckable(True)
+                action.triggered.connect(
+                    lambda checked, i=index: (
+                        self._selectInnerTab(i) if checked else None
+                    )
+                )
+                viewActionGroup.addAction(action)
+                viewMenu.addAction(action)
+                self._viewMenuActions[index] = action
+        else:
+            # PC: アクティブタブ内のウィジェット表示オンオフ
+            for kind, label in (
+                ("timeline", "チャート"),
+                ("front", "正面図"),
+                ("details", "詳細"),
+            ):
+                action = QAction(label, self)
+                action.setCheckable(True)
+                action.setChecked(True)
+                action.triggered.connect(
+                    lambda checked, k=kind: self._setViewVisible(k, checked)
+                )
+                viewMenu.addAction(action)
+                self._viewMenuActions[kind] = action
+        self._syncViewMenu()
 
         self.updateEditActions()
-
-    def onViewToggled(self, widget, visible: bool):
-        widget.setVisible(visible)
-        # レイアウト確定後に再描画・幅再計算
-        QTimer.singleShot(0, self.chartAreaCanvas.syncWidth)
-        QTimer.singleShot(0, self.chartAreaCanvas.update)
 
     def settingsAction(self):
         dialog = SettingsDialog(self.player, self)
@@ -446,10 +446,7 @@ class MainWindow(QMainWindow):
                     self.player.setSource(QUrl.fromLocalFile(local_bgm))
                 else:
                     self.bgmPath = None
-                self.chartAreaCanvas.onChartChanged()
-                self.detailsView.updateNoteInfo()
-                self.detailsView.refreshLayerList()
-                self.detailsView.refreshChartInfo()
+                self._refreshAllTimelineViews()
                 self.markSaved()
             elif action == "exportBinary":
                 target = path if path.endswith(".bea") else f"{path}.bea"
@@ -802,165 +799,186 @@ class MainWindow(QMainWindow):
     def setupWidget(self):
         self.uiType = self._resolveUiType()
 
-        # --- 共通ウィジェット（PC/スマホ共通） ---
-        self.chartCanvases: list[ChartViewWidget] = []
-        self.chartScrollAreas: list[QScrollArea] = []
+        # タイムラインタブ: 各タブがタイムライン/正面図/詳細の内側タブを持つ
+        self.timelineTabs: list[TimelineTab] = []
+        self.timelineTabWidget = QTabWidget()
+        self.timelineTabWidget.setTabsClosable(True)
+        # タブが溢れたらタブバー左右のスクロールボタンで移動できるようにする
+        tabBar = self.timelineTabWidget.tabBar()
+        if hasattr(tabBar, "setUsesScrollButtons"):
+            tabBar.setUsesScrollButtons(True)
+        self.timelineTabWidget.tabCloseRequested.connect(self._closeTimelineTab)
+        self.timelineTabWidget.currentChanged.connect(self._onTimelineTabChanged)
 
-        # 楽曲情報編集（詳細）
-        self.detailsView = DetailsViewWidget(self.editing)
+        self._addTimelineTab()
+        self._arrangeTabs()
+        self._onTimelineTabChanged(0)
 
-        # 最初のタイムライン（プライマリ）
-        self.chartScrollArea, self.chartAreaCanvas = self._createChartCanvas()
-
-        # 詳細 → アクティブなキャンバスへ動的ディスパッチ（複数タイムライン対応）
-        self.detailsView.chartChanged.connect(
-            lambda: self.chartAreaCanvas.onChartChanged()
-        )
-        self.detailsView.zoomChanged.connect(
-            lambda v: self.chartAreaCanvas.setZoomFactor(v)
-        )
-        self.detailsView.snapChanged.connect(
-            lambda v: self.chartAreaCanvas.setSnapValue(v)
-        )
-        self.detailsView.laneDivisionChanged.connect(
-            lambda v: self.chartAreaCanvas.setLaneDivision(v)
-        )
-        self.detailsView.attachSkyNoteRequested.connect(
-            lambda: self.chartAreaCanvas.attachSkyNoteToSelection()
-        )
-        self.detailsView.detachSkyNoteRequested.connect(
-            lambda: self.chartAreaCanvas.detachSkyNoteFromSelection()
-        )
-        self.detailsView.addKnotRequested.connect(
-            lambda: self.chartAreaCanvas.addKnot()
-        )
-        self.detailsView.removeKnotRequested.connect(
-            lambda: self.chartAreaCanvas.removeSelectedKnot()
-        )
-        self.detailsView.skyKnotCurveChanged.connect(
-            lambda i, lane_curve, pos_curve: self.chartAreaCanvas.setSkyKnotCurve(
-                i, lane_curve, pos_curve
+    def _createTimelineTab(self) -> TimelineTab:
+        tab = TimelineTab(self.editing, self.player, self.uiType)
+        tab.chartChanged.connect(lambda t=tab: self._onTimelineChartChanged(t))
+        # グローバルなツールバー/オーバーレイ状態はアクティブタブに追従
+        tab.canvas.noteSelectionChanged.connect(self._updateEditActionsSafe)
+        tab.canvas.noteSelectionChanged.connect(self._onNoteSelectionChangedForOverlay)
+        tab.canvas.clipboardChanged.connect(self._updateEditActionsSafe)
+        tab.canvas.playbackStateChanged.connect(self.onPlaybackStateChanged)
+        tab.canvas.pasteModeChanged.connect(self._onPasteModeChanged)
+        if tab.innerTabs is not None:
+            tab.innerTabs.currentChanged.connect(
+                lambda _i, t=tab: self._onTimelineInnerTabChanged(t)
             )
-        )
-        self.detailsView.otherLayerModeChanged.connect(
-            lambda v: self.chartAreaCanvas.setOtherLayerMode(v)
-        )
-        self.detailsView.gotoMeasureRequested.connect(
-            lambda m: self.chartAreaCanvas.goToMeasure(m)
-        )
-        self.detailsView.speedChanged.connect(
-            lambda s: self.chartAreaCanvas.setPlaybackSpeed(s)
-        )
-        self.detailsView.interpolateHiSpeedRequested.connect(
-            lambda: self.chartAreaCanvas.interpolateHiSpeed()
-        )
-        self.detailsView.savePresetRequested.connect(self._savePreset)
-        self.detailsView.applyPresetRequested.connect(
-            lambda notes: self.chartAreaCanvas.applyPresetNotes(notes)
-        )
-
-        # 正面図
-        self.frontViewScrollArea = QScrollArea()
-        frontViewCanvas = FrontViewWidget(self.editing, self.chartAreaCanvas)
-        self.frontViewScrollArea.setWidget(frontViewCanvas)
-        self.frontViewScrollArea.setWidgetResizable(True)
-
-        # 初期の表示設定を反映
-        self.chartAreaCanvas.emitViewSettings()
-        # 初期はノーツ未選択の状態を表示
-        self.detailsView.updateNoteInfo()
-
-        if self.uiType == "mobile":
-            self._arrangeMobile()
-        else:
-            self._arrangePc()
-
-    def _createChartCanvas(self):
-        """チャートキャンバス＋スクロール領域を生成し、共通シグナルを配線する。"""
-        scrollArea = QScrollArea()
-        canvas = ChartViewWidget(self.editing, scrollArea, self.player)
-        # モバイルは離しても確定せず、フローティングのボタンで確定/キャンセル
-        canvas.confirmPasteOnRelease = self.uiType != "mobile"
-        scrollArea.setWidget(canvas)
-        scrollArea.setWidgetResizable(False)
-        # キャンバスごとのシグナル（全タイムライン共通のスロットへ）
-        canvas.viewSettingsChanged.connect(self.onViewSettingsChanged)
-        canvas.noteSelectionChanged.connect(self.detailsView.updateNoteInfo)
-        canvas.noteSelectionChanged.connect(self._onNoteSelectionChangedForOverlay)
-        canvas.playbackStateChanged.connect(self.onPlaybackStateChanged)
-        canvas.skyKnotsChanged.connect(self.detailsView.refreshKnotList)
-        canvas.clipboardChanged.connect(self.updateEditActions)
-        canvas.pasteModeChanged.connect(self._onPasteModeChanged)
-        self.chartCanvases.append(canvas)
-        self.chartScrollAreas.append(scrollArea)
-        return scrollArea, canvas
+        return tab
 
     def _addTimelineTab(self):
-        """新しいタイムライン（チャートビュー）をタブとして追加する。"""
-        scrollArea, _canvas = self._createChartCanvas()
-        # 正面図タブの前（= タイムラインタブの末尾）に挿入する
-        insertAt = len(self.chartCanvases) - 1
-        index = self.mobileTabs.insertTab(
-            insertAt, scrollArea, f"タイムライン {len(self.chartCanvases)}"
-        )
-        self.mobileTabs.setCurrentIndex(index)
-        self._onMobileTabChanged(index)
+        """新しいタイムラインタブ（タイムライン/正面図/詳細）を追加する。"""
+        previous = getattr(self, "_activeTimelineTab", None)
+        tab = self._createTimelineTab()
+        if previous is not None and self.uiType != "mobile":
+            # PC はスプリッタ表示のオンオフを現在のタブに合わせる
+            for kind in ("timeline", "front", "details"):
+                tab.setViewVisible(kind, previous.isViewVisible(kind))
+        self.timelineTabs.append(tab)
+        index = self.timelineTabWidget.addTab(tab, "")
+        self._updateTimelineTabTitles()
+        self.timelineTabWidget.setCurrentIndex(index)
 
-    def _arrangePc(self):
-        """PC版レイアウト（従来のまま）。"""
-        verticalSplitter = QSplitter(Qt.Orientation.Vertical)
-        verticalSplitter.addWidget(self.chartScrollArea)
-        verticalSplitter.addWidget(self.frontViewScrollArea)
-        verticalSplitter.splitterMoved.connect(self.chartAreaCanvas.onResized)
-        verticalSplitter.setStretchFactor(0, 3)
-        verticalSplitter.setStretchFactor(1, 1)
-        verticalSplitter.setSizes(
-            [int(Const.WINDOW_HEIGHT * 0.6), int(Const.WINDOW_HEIGHT * 0.4)]
-        )
-
-        horizontalSplitter = QSplitter(Qt.Orientation.Horizontal)
-        horizontalSplitter.addWidget(verticalSplitter)
-        horizontalSplitter.addWidget(self.detailsView)
-        horizontalSplitter.setStretchFactor(0, 3)
-        horizontalSplitter.setStretchFactor(1, 1)
-        horizontalSplitter.setSizes(
-            [int(Const.WINDOW_WIDTH * 0.75), int(Const.WINDOW_WIDTH * 0.25)]
-        )
-        self.setCentralWidget(horizontalSplitter)
-
-    def _arrangeMobile(self):
-        """スマホ版レイアウト（複数タイムライン＋正面図＋詳細のタブ）。"""
-        # タイムライン（チャート）タブ＋正面図タブ＋詳細タブ
-        self.mobileTabs = QTabWidget()
-        for i, scrollArea in enumerate(self.chartScrollAreas):
+    def _updateTimelineTabTitles(self):
+        for i in range(self.timelineTabWidget.count()):
             title = "チャート" if i == 0 else f"タイムライン {i + 1}"
-            self.mobileTabs.addTab(scrollArea, title)
-        self.mobileTabs.addTab(self.frontViewScrollArea, "正面図")
-        self.mobileTabs.addTab(self.detailsView, "詳細")
-        self.mobileTabs.currentChanged.connect(self._onMobileTabChanged)
+            self.timelineTabWidget.setTabText(i, title)
 
-        # タブ一覧グリッド（Chrome風）＋タイムライン追加ボタン
+    def _closeTimelineTab(self, index: int):
+        """外側タイムラインタブを閉じる（最後の1つは閉じない）。"""
+        if self.timelineTabWidget.count() <= 1:
+            return
+        tab = self.timelineTabWidget.widget(index)
+        if tab is None:
+            return
+        self.timelineTabWidget.blockSignals(True)
+        self.timelineTabWidget.removeTab(index)
+        if tab in self.timelineTabs:
+            self.timelineTabs.remove(tab)
+        self.timelineTabWidget.blockSignals(False)
+        tab.deleteLater()
+        self._updateTimelineTabTitles()
+        self._onTimelineTabChanged(self.timelineTabWidget.currentIndex())
+
+    def _onTimelineTabChanged(self, index: int):
+        """外側タブ切替でアクティブなキャンバス/詳細/正面図を更新。"""
+        tabs = getattr(self, "timelineTabs", [])
+        if not (0 <= index < len(tabs)):
+            return
+        tab = tabs[index]
+        self._activeTimelineTab = tab
+        self.chartAreaCanvas = tab.canvas
+        self.chartScrollArea = tab.scrollArea
+        self.detailsView = tab.detailsView
+        self.frontViewScrollArea = tab.frontViewArea
+        for i, other in enumerate(tabs):
+            other.setActive(i == index)
+        tab.detailsView.updateNoteInfo()
+        tab.detailsView.refreshPresetList()
+        tab.canvas.emitViewSettings()
+        tab.canvas.onChartChanged()
+        tab.canvas.syncWidth()
+        self._syncViewMenu()
+        self._updateEditActionsSafe()
+        self._onNoteSelectionChangedForOverlay()
+        self._onPasteModeChanged(tab.canvas.pasteData is not None)
+        QTimer.singleShot(0, tab.canvas.syncWidth)
+
+    def _onTimelineInnerTabChanged(self, tab: TimelineTab):
+        if tab.innerTabs is None:
+            return
+        if getattr(self, "_activeTimelineTab", None) is not tab:
+            return
+        self._syncViewMenu()
+        if tab.innerTabs.currentIndex() == 0:
+            QTimer.singleShot(0, tab.canvas.syncWidth)
+        elif tab.innerTabs.currentIndex() == 1:
+            tab.frontView.update()
+        else:
+            # 表示設定タブを開いたときにアクティブキャンバスの値を反映
+            tab.canvas.emitViewSettings()
+            tab.detailsView.refreshPresetList()
+
+    def _onTimelineChartChanged(self, source_tab: TimelineTab):
+        """1つの詳細ビューからの譜面変更を全タイムラインタブへ反映する。"""
+        for tab in self.timelineTabs:
+            tab.canvas.onChartChanged()
+            if tab is not source_tab:
+                tab.detailsView.updateNoteInfo()
+                tab.detailsView.refreshLayerList()
+                tab.detailsView.refreshChartInfo()
+
+    def _refreshAllTimelineViews(self):
+        """読込等で譜面全体が変わったときに全タブの表示を更新する。"""
+        for tab in self.timelineTabs:
+            tab.canvas.onChartChanged()
+            tab.detailsView.updateNoteInfo()
+            tab.detailsView.refreshLayerList()
+            tab.detailsView.refreshChartInfo()
+
+    def _updateEditActionsSafe(self):
+        # setupWidget はツールバー/メニューより前に走るため、未生成なら何もしない
+        if hasattr(self, "copyAction"):
+            self.updateEditActions()
+
+    def _syncViewMenu(self):
+        actions = getattr(self, "_viewMenuActions", None)
+        tab = getattr(self, "_activeTimelineTab", None)
+        if not actions or tab is None:
+            return
+        if self.uiType == "mobile":
+            if tab.innerTabs is None:
+                return
+            action = actions.get(tab.innerTabs.currentIndex())
+            if action is not None and not action.isChecked():
+                action.setChecked(True)
+        else:
+            for kind, action in actions.items():
+                visible = tab.isViewVisible(kind)
+                if action.isChecked() != visible:
+                    action.setChecked(visible)
+
+    def _selectInnerTab(self, index: int):
+        tab = getattr(self, "_activeTimelineTab", None)
+        if tab is None or tab.innerTabs is None:
+            return
+        if 0 <= index < tab.innerTabs.count():
+            tab.innerTabs.setCurrentIndex(index)
+
+    def _setViewVisible(self, kind: str, visible: bool):
+        """PC: アクティブタブのウィジェット表示を切り替える（全タブに適用）。"""
+        for tab in self.timelineTabs:
+            tab.setViewVisible(kind, visible)
+        QTimer.singleShot(0, self.chartAreaCanvas.syncWidth)
+        self.chartAreaCanvas.update()
+
+    def _arrangeTabs(self):
+        """外側タイムラインタブ＋追加ボタン（PC/スマホ共通）。"""
+        root = QWidget()
+        root_layout = QVBoxLayout(root)
+        root_layout.setContentsMargins(0, 0, 0, 0)
+        root_layout.addWidget(self.timelineTabWidget)
+        self.setCentralWidget(root)
+
         corner = QWidget()
         corner_layout = QHBoxLayout(corner)
         corner_layout.setContentsMargins(0, 0, 0, 0)
         corner_layout.setSpacing(4)
         addTabButton = QPushButton("＋")
         addTabButton.setFixedSize(32, 28)
-        addTabButton.clicked.connect(self._addTimelineTab)
+        addTabButton.setToolTip("タイムラインを追加")
+        addTabButton.clicked.connect(lambda: self._addTimelineTab())
         corner_layout.addWidget(addTabButton)
-        self._tabGridButton = QPushButton("▦")
-        self._tabGridButton.setFixedSize(32, 28)
-        self._tabGridButton.clicked.connect(self._showTabGrid)
-        corner_layout.addWidget(self._tabGridButton)
-        self.mobileTabs.setCornerWidget(corner, Qt.Corner.TopRightCorner)
+        self.timelineTabWidget.setCornerWidget(corner, Qt.Corner.TopRightCorner)
 
-        root = QWidget()
-        root_layout = QVBoxLayout(root)
-        root_layout.setContentsMargins(0, 0, 0, 0)
-        root_layout.addWidget(self.mobileTabs)
-        self.setCentralWidget(root)
+        if self.uiType == "mobile":
+            self._setupFloatingActions(root)
 
-        # 選択中のフローティングアクション（スマホ・下部中央）
+    def _setupFloatingActions(self, root: QWidget):
+        """選択中のフローティングアクション（スマホ・下部中央）。"""
         self.floatingActions = QFrame(root)
         self.floatingActions.setStyleSheet("QFrame { background-color: #3a3a3a; }")
         fa_layout = QHBoxLayout(self.floatingActions)
@@ -1025,54 +1043,6 @@ class MainWindow(QMainWindow):
         x = max(0, (self.width() - hint.width()) // 2)
         y = max(0, self.height() - hint.height() - 8)
         floating.setGeometry(x, y, hint.width(), hint.height())
-
-    def _showTabGrid(self):
-        """タブ一覧をグリッドで表示（Chromeのタブ切替風）。"""
-        tabs = self.mobileTabs
-        old = getattr(self, "_tabGrid", None)
-        if old is not None:
-            old.close()
-            self._tabGrid = None
-            return
-
-        grid = QFrame(self.mobileTabs)
-        grid.setStyleSheet("QFrame { background-color: #2b2b2b; }")
-        gl = QGridLayout(grid)
-        gl.setContentsMargins(8, 8, 8, 8)
-        gl.setSpacing(6)
-        for i in range(tabs.count()):
-            button = QPushButton(tabs.tabText(i))
-            button.setMinimumSize(120, 48)
-            button.clicked.connect(lambda _=False, idx=i: self._selectTab(idx))
-            gl.addWidget(button, i // 3, i % 3)
-
-        self._tabGrid = grid
-        grid.move(
-            self._tabGridButton.mapTo(
-                self.mobileTabs, QPoint(0, self._tabGridButton.height())
-            )
-        )
-        grid.show()
-        grid.raise_()
-
-    def _selectTab(self, index: int):
-        self.mobileTabs.setCurrentIndex(index)
-        grid = getattr(self, "_tabGrid", None)
-        if grid is not None:
-            grid.close()
-            self._tabGrid = None
-
-    def _onMobileTabChanged(self, index: int):
-        """タブ切替でアクティブなタイムライン（キャンバス）を更新。"""
-        canvases = getattr(self, "chartCanvases", [])
-        if 0 <= index < len(canvases):
-            self.chartAreaCanvas = canvases[index]
-            self.updateEditActions()
-            self.chartAreaCanvas.syncWidth()
-
-    def onViewSettingsChanged(self, zoom: float, snap: int, laneDivision: int):
-        # ホイール等での変更を表示設定コンボへ反映（タイトル表示は廃止）
-        self.detailsView.updateViewSettings(zoom, snap, laneDivision)
 
     def resizeEvent(self, event):
         super().resizeEvent(event)
