@@ -6,6 +6,7 @@ from collections.abc import Callable
 from PySide6 import QtMultimedia
 from PySide6.QtCore import (
     QElapsedTimer,
+    QEvent,
     QPoint,
     QPointF,
     QRect,
@@ -130,6 +131,10 @@ class ChartViewWidget(QWidget):
         # ピンチ開始時のズーム倍率（totalScaleFactor の基準）
         self._pinchStartH: float | None = None
         self._pinchStartV: float | None = None
+        # 2本指のタッチ座標（軸別ピンチのスケール算出用）
+        self._pinchPts: list[QPointF] | None = None
+        self._pinchStartDx: float | None = None
+        self._pinchStartDy: float | None = None
         self.longPressTimer = QTimer(self)
         self.longPressTimer.setSingleShot(True)
         self.longPressTimer.setInterval(500)
@@ -508,7 +513,21 @@ class ChartViewWidget(QWidget):
         self.syncWidth()
 
     def event(self, event):
-        # ピンチズーム（縦横同時）。totalScaleFactor で滑らかに拡大縮小する。
+        et = event.type()
+        # 2本指のタッチ座標を追跡（ピンチの軸別スケール算出用）。
+        # イベントは accept せず、通常のタッチ→マウス変換／ジェスチャ認識に任せる。
+        if et in (QEvent.Type.TouchBegin, QEvent.Type.TouchUpdate):
+            pts = [
+                p
+                for p in event.touchPoints()
+                if p.state() != Qt.TouchPointState.TouchPointReleased
+            ]
+            if len(pts) >= 2:
+                self._pinchPts = [pts[0].position(), pts[1].position()]
+        elif et in (QEvent.Type.TouchEnd, QEvent.Type.TouchCancel):
+            self._pinchPts = None
+
+        # ピンチズーム（軸別）。横ピンチは横だけ、縦ピンチは縦だけズームする。
         if isinstance(event, QGestureEvent):
             pinch = event.gesture(Qt.GestureType.PinchGesture)
             if pinch is not None:
@@ -519,29 +538,59 @@ class ChartViewWidget(QWidget):
                 if state == Qt.GestureState.GestureStarted:
                     self._pinchStartH = self.horizontalZoom
                     self._pinchStartV = self.getZoomFactor()
+                    self._pinchStartDx = None
+                    self._pinchStartDy = None
+                    if self._pinchPts is not None:
+                        p1, p2 = self._pinchPts
+                        self._pinchStartDx = p1.x() - p2.x()
+                        self._pinchStartDy = p1.y() - p2.y()
                     self.longPressTimer.stop()
                     self.longPressPos = None
                 elif state == Qt.GestureState.GestureUpdated:
-                    total = pinch.totalScaleFactor()
-                    if (
-                        self._pinchStartH is not None
-                        and self._pinchStartV is not None
-                        and total
-                        and total != 1.0
-                    ):
-                        self.setZoomFactors(
-                            self._pinchStartH * total,
-                            self._pinchStartV * total,
-                        )
+                    self._applyPinchZoom(pinch)
                 elif state in (
                     Qt.GestureState.GestureFinished,
                     Qt.GestureState.GestureCancelled,
                 ):
                     self._pinchStartH = None
                     self._pinchStartV = None
+                    self._pinchPts = None
                 event.accept()
                 return True
         return super().event(event)
+
+    def _applyPinchZoom(self, pinch):
+        """2本指の座標から横・縦のスケールを個別に算出して適用する。"""
+        if self._pinchStartH is None or self._pinchStartV is None:
+            return
+
+        sx = None
+        sy = None
+        if self._pinchPts is not None and self._pinchStartDx is not None:
+            p1, p2 = self._pinchPts
+            dx = p1.x() - p2.x()
+            dy = p1.y() - p2.y()
+            # 指の開きが十分ある軸だけスケール対象にする（0除算・ノイズ回避）
+            if abs(self._pinchStartDx) > 20:
+                sx = abs(dx) / abs(self._pinchStartDx)
+            if abs(self._pinchStartDy) > 20:
+                sy = abs(dy) / abs(self._pinchStartDy)
+
+        if sx is None and sy is None:
+            # タッチ座標が取れない環境では一律ズームにフォールバック
+            total = pinch.totalScaleFactor()
+            if total and total != 1.0:
+                sx = sy = total
+
+        # デッドゾーン: 変化が小さい軸はズームしない（軸を独立させる）
+        if sx is not None and abs(sx - 1.0) < 0.05:
+            sx = None
+        if sy is not None and abs(sy - 1.0) < 0.05:
+            sy = None
+
+        h = self._pinchStartH * (sx if sx is not None else 1.0)
+        v = self._pinchStartV * (sy if sy is not None else 1.0)
+        self.setZoomFactors(h, v)
 
     def onLongPress(self):
         # 貼り付けモード中の長押しは何もしない（誤キャンセル防止）。
