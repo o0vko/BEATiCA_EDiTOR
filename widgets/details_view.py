@@ -169,6 +169,10 @@ class DetailsViewWidget(QWidget):
         self.speedCombo = QComboBox()
         for speed in (0.25, 0.5, 0.75, 1.0):
             self.speedCombo.addItem(f"{int(speed * 100)}%", speed)
+        # 既定は 100%（1.0）。先頭の 25% が選ばれないようにする。
+        default_speed_index = self.speedCombo.findData(1.0)
+        if default_speed_index >= 0:
+            self.speedCombo.setCurrentIndex(default_speed_index)
         self.speedCombo.activated.connect(self.onSpeedComboActivated)
         layout.addWidget(speedLabel)
         layout.addWidget(self.speedCombo)
