@@ -18,6 +18,10 @@ from objects.audio_engine import AudioEngine
 SETTINGS_ORG = "BEATiCA"
 SETTINGS_APP = "EDiTOR"
 
+# バッファサイズのプリセット（ミリ秒）。小さいほど低遅延＝高精度。
+BUFFER_MS_OPTIONS = [10, 20, 30, 50, 80, 120, 200]
+DEFAULT_BUFFER_MS = 50.0
+
 
 class SettingsDialog(QDialog):
     """音声出力（スピーカー）と低遅延モードを設定するダイアログ"""
@@ -48,12 +52,13 @@ class SettingsDialog(QDialog):
             self._selectCurrentDevice()
         form.addRow(QLabel("出力デバイス (スピーカー)"), self.deviceCombo)
 
-        # 再生モード（低遅延）
-        self.intentCombo = QComboBox()
-        self.intentCombo.addItem("標準", False)
-        self.intentCombo.addItem("低遅延 (バッファを小さく)", True)
-        self._selectCurrentIntent()
-        form.addRow(QLabel("再生モード"), self.intentCombo)
+        # バッファサイズ（低遅延＝高精度 / 大＝安定）。即時反映。
+        self.bufferCombo = QComboBox()
+        for ms in BUFFER_MS_OPTIONS:
+            self.bufferCombo.addItem(f"{ms} ms", ms)
+        self._selectCurrentBuffer()
+        self.bufferCombo.activated.connect(self.onBufferChanged)
+        form.addRow(QLabel("バッファサイズ (小=高精度/大=安定)"), self.bufferCombo)
 
         # オートセーブ間隔（秒、0で無効）
         self.autosaveSpin = QSpinBox()
@@ -144,9 +149,18 @@ class SettingsDialog(QDialog):
         )
         self.deviceCombo.setCurrentIndex(index)
 
-    def _selectCurrentIntent(self):
-        index = 1 if self.audio.lowLatency() else 0
-        self.intentCombo.setCurrentIndex(index)
+    def _selectCurrentBuffer(self):
+        current = self.audio.bufferMs()
+        index = min(
+            range(len(BUFFER_MS_OPTIONS)),
+            key=lambda i: abs(BUFFER_MS_OPTIONS[i] - current),
+        )
+        self.bufferCombo.setCurrentIndex(index)
+
+    def onBufferChanged(self, index: int):
+        ms = float(self.bufferCombo.itemData(index))
+        self.audio.setBufferMs(ms)
+        QSettings(SETTINGS_ORG, SETTINGS_APP).setValue("audio/bufferMs", ms)
 
     def apply(self):
         """選択内容を実際の出力へ適用して保存"""
@@ -155,7 +169,7 @@ class SettingsDialog(QDialog):
             if isinstance(device, QAudioDevice):
                 self.audio.setAudioDevice(device)
 
-        self.audio.setLowLatency(bool(self.intentCombo.currentData()))
+        self.audio.setBufferMs(float(self.bufferCombo.currentData()))
 
         self.save()
 
@@ -165,7 +179,7 @@ class SettingsDialog(QDialog):
             settings.setValue(
                 "audio/deviceId", bytes(self.deviceCombo.currentData().id())
             )
-        settings.setValue("audio/lowLatency", bool(self.intentCombo.currentData()))
+        settings.setValue("audio/bufferMs", float(self.bufferCombo.currentData()))
         settings.setValue("ui/type", str(self.uiTypeCombo.currentData()))
 
     def accept(self):
@@ -177,13 +191,21 @@ def applySavedAudioSettings(audio: AudioEngine):
     """保存済みの音声設定を読み込んで適用する（起動時に呼ぶ）"""
     settings = QSettings(SETTINGS_ORG, SETTINGS_APP)
 
-    # 低遅延モード
-    raw_low_latency = settings.value("audio/lowLatency", False)
-    if isinstance(raw_low_latency, str):
-        low_latency = raw_low_latency.lower() in ("1", "true", "yes")
+    # バッファサイズ（ミリ秒）。未保存なら旧 lowLatency 設定から推定。
+    raw_buffer = settings.value("audio/bufferMs", None)
+    if raw_buffer is None:
+        raw_low_latency = settings.value("audio/lowLatency", False)
+        if isinstance(raw_low_latency, str):
+            low_latency = raw_low_latency.lower() in ("1", "true", "yes")
+        else:
+            low_latency = bool(raw_low_latency)
+        buffer_ms = 20.0 if low_latency else DEFAULT_BUFFER_MS
     else:
-        low_latency = bool(raw_low_latency)
-    audio.setLowLatency(low_latency)
+        try:
+            buffer_ms = float(raw_buffer)
+        except (TypeError, ValueError):
+            buffer_ms = DEFAULT_BUFFER_MS
+    audio.setBufferMs(buffer_ms)
 
     # 出力デバイス
     deviceId = settings.value("audio/deviceId", None)

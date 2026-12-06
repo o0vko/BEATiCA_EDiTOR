@@ -39,8 +39,11 @@ class AudioEngine(QObject):
     # デコード/出力に使う固定フォーマット（互換性重視）
     _SAMPLE_RATE = 44100
     _CHANNELS = 2
-    _LOW_LATENCY_BUFFER = 8192
-    _DEFAULT_BUFFER = 16384
+    # バッファサイズ（ミリ秒）。小さいほど低遅延＝高精度だが、
+    # アンダーラン（プチプチ）しやすい。ユーザー設定で選択する。
+    _DEFAULT_BUFFER_MS = 50.0
+    _MIN_BUFFER_MS = 5.0
+    _MAX_BUFFER_MS = 500.0
 
     def __init__(self, parent=None):
         super().__init__(parent)
@@ -56,7 +59,7 @@ class AudioEngine(QObject):
         self._playing = False
         self._duration_ms = 0
         self._volume = 1.0
-        self._low_latency = False
+        self._buffer_ms = self._DEFAULT_BUFFER_MS
         self._speed = 1.0  # 再生速度（タイムライン速度）。1.0で等速
 
         # QMediaPlayer フォールバック用（iOS 等で QAudioDecoder が使えない場合）
@@ -94,11 +97,19 @@ class AudioEngine(QObject):
     def volume(self) -> float:
         return self._volume
 
+    def setBufferMs(self, ms: float) -> None:
+        """バッファサイズをミリ秒で設定（低遅延＝高精度 / 大＝安定）。"""
+        self._buffer_ms = max(self._MIN_BUFFER_MS, min(self._MAX_BUFFER_MS, float(ms)))
+
+    def bufferMs(self) -> float:
+        return self._buffer_ms
+
+    # 後方互換: 低遅延モードはバッファサイズのプリセットとして扱う
     def setLowLatency(self, low: bool) -> None:
-        self._low_latency = bool(low)
+        self.setBufferMs(20.0 if low else self._DEFAULT_BUFFER_MS)
 
     def lowLatency(self) -> bool:
-        return self._low_latency
+        return self._buffer_ms <= 20.0
 
     def setSpeed(self, speed: float) -> None:
         """再生速度を設定（0.25〜2.0）。ピッチは変わる（エディタ用途の簡易実装）。"""
@@ -324,12 +335,16 @@ class AudioEngine(QObject):
             return
         if not self._pcm or self._fmt is None:
             return
+        fmt = self._output_format()
         if self._sink is None:
-            self._sink = QAudioSink(self._audio_device, self._output_format(), self)
+            self._sink = QAudioSink(self._audio_device, fmt, self)
             self._sink.setVolume(self._volume)
-        self._sink.setBufferSize(
-            self._LOW_LATENCY_BUFFER if self._low_latency else self._DEFAULT_BUFFER
+        # バッファサイズ（ミリ秒）をバイト数へ換算して設定する。
+        bytes_per_frame = max(1, fmt.bytesPerFrame())
+        buffer_bytes = int(
+            fmt.sampleRate() * bytes_per_frame * self._buffer_ms / 1000.0
         )
+        self._sink.setBufferSize(max(1024, buffer_bytes))
         # C++ 実装の QBuffer を使う（Python の QIODevice は音声スレッドで
         # GIL 競合を起こしアンダーラン＝プチプチ音の原因になる）。
         buffer = QBuffer(self)
