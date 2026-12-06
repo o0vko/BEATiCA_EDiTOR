@@ -626,19 +626,16 @@ class ChartViewWidget(QWidget):
         self.zoomByFactor(factor)
 
     def zoomByFactor(self, factor: float):
-        newPps = self.pixelsPerSecond * factor
-        newPps = max(
-            Const.PIXELS_PER_SECOND * Const.ZOOM_MIN,
-            min(Const.PIXELS_PER_SECOND * Const.ZOOM_MAX, newPps),
-        )
-        if abs(newPps - self.pixelsPerSecond) < 1e-6:
-            return
+        self.setZoomFactor(self.getZoomFactor() * factor)
 
-        # 現在のビューポート上端が示す time を保持する
+    def _commitZoom(self, hFactor: float, vFactor: float):
+        """横・縦ズームを反映し、ビューポート上端の時刻を維持する。"""
         bar = self.scrollArea.verticalScrollBar()
         timeTop = self.getTimeFromYPoint(bar.value())
 
-        self.pixelsPerSecond = newPps
+        self.horizontalZoom = hFactor
+        self.laneWidth = Const.NOTE_WIDTH * hFactor
+        self.pixelsPerSecond = Const.PIXELS_PER_SECOND * vFactor
         self.syncWidth()
 
         bar.setValue(
@@ -681,11 +678,7 @@ class ChartViewWidget(QWidget):
         factor = max(Const.ZOOM_MIN, min(Const.ZOOM_MAX, float(factor)))
         if abs(factor - self.horizontalZoom) < 1e-6:
             return
-        self.horizontalZoom = factor
-        self.laneWidth = Const.NOTE_WIDTH * factor
-        self.syncWidth()
-        self.emitViewSettings()
-        self.update()
+        self._commitZoom(factor, self.getZoomFactor())
 
     def horizontalZoomBy(self, factor: float):
         self.setHorizontalZoom(self.horizontalZoom * factor)
@@ -694,32 +687,16 @@ class ChartViewWidget(QWidget):
         """横・縦ズームを同時に設定（ピンチ用）。"""
         h = max(Const.ZOOM_MIN, min(Const.ZOOM_MAX, float(hFactor)))
         v = max(Const.ZOOM_MIN, min(Const.ZOOM_MAX, float(vFactor)))
-        newPps = Const.PIXELS_PER_SECOND * v
-        if (
-            abs(h - self.horizontalZoom) < 1e-6
-            and abs(newPps - self.pixelsPerSecond) < 1e-6
-        ):
+        if abs(h - self.horizontalZoom) < 1e-6 and abs(v - self.getZoomFactor()) < 1e-6:
             return
-        self.horizontalZoom = h
-        self.laneWidth = Const.NOTE_WIDTH * h
-        self.pixelsPerSecond = newPps
-        self.syncWidth()
-        self.emitViewSettings()
-        self.update()
+        self._commitZoom(h, v)
 
     def setZoomFactor(self, factor: float):
         """コンボボックス等からズーム倍率を設定"""
-        newPps = Const.PIXELS_PER_SECOND * factor
-        newPps = max(
-            Const.PIXELS_PER_SECOND * Const.ZOOM_MIN,
-            min(Const.PIXELS_PER_SECOND * Const.ZOOM_MAX, newPps),
-        )
-        if abs(newPps - self.pixelsPerSecond) < 1e-6:
+        v = max(Const.ZOOM_MIN, min(Const.ZOOM_MAX, float(factor)))
+        if abs(v - self.getZoomFactor()) < 1e-6:
             return
-        self.pixelsPerSecond = newPps
-        self.syncWidth()
-        self.emitViewSettings()
-        self.update()
+        self._commitZoom(self.horizontalZoom, v)
 
     def setSnapValue(self, snap: int):
         """コンボボックス等からスナップ分割数を設定"""
