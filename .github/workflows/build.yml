@@ -91,6 +91,8 @@ jobs:
   android:
     name: Build Android
     runs-on: ubuntu-24.04
+    # Maven Central の 429 等による一時的な失敗でリリース全体を止めない
+    continue-on-error: true
 
     steps:
       - uses: actions/checkout@v4
@@ -194,7 +196,24 @@ jobs:
             done
           ' EXIT
 
-          uv run build.py
+          # Maven Central の一時的な 429 (Too Many Requests) 等で
+          # Gradle の依存解決が失敗することがあるため、数回リトライする。
+          attempt=0
+          max_attempts=3
+          until [ "$attempt" -ge "$max_attempts" ]; do
+            attempt=$((attempt + 1))
+            echo "== Build attempt ${attempt}/${max_attempts} =="
+            if uv run build.py; then
+              echo "== Build succeeded on attempt ${attempt} =="
+              exit 0
+            fi
+            if [ "$attempt" -lt "$max_attempts" ]; then
+              echo "== Build failed on attempt ${attempt}; retrying in 60s =="
+              sleep 60
+            fi
+          done
+          echo "== Build failed after ${max_attempts} attempts =="
+          exit 1
 
       - name: Dump config.log on failure
         if: failure()
