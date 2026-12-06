@@ -1629,6 +1629,92 @@ class ChartViewWidget(QWidget):
         # いても（始点・終点・コネクター）所属するロングノーツを返す
         return self._longNoteContaining(note)
 
+    @staticmethod
+    def _swapNoteGeometry(a: Note, b: Note):
+        """2ノーツの beat/lane/width を入れ替える（曲線種別はそのまま）。"""
+        a.beat, b.beat = b.beat, a.beat
+        a.lane, b.lane = b.lane, a.lane
+        a.width, b.width = b.width, a.width
+
+    def _ensureLongNoteStepsInRange(self, longNote: LongNote) -> bool:
+        """中継点が常に始点〜終点の間に収まるよう補正する（MMW4CC相当）。
+
+        始点が終点より後ろに来た場合は始点と終点を、始点が最初の中継点より
+        後ろに来た場合は始点と最初の中継点を、終点が最後の中継点より前に
+        来た場合は終点と最後の中継点を入れ替える。入れ替えたら True。
+        """
+        steps = longNote.steps
+        if len(steps) < 2:
+            return False
+        byId = {n.id: n for n in self.editing.chart.notes}
+        startId, endId = steps[0], steps[-1]
+        start = byId.get(startId)
+        end = byId.get(endId)
+        if start is None or end is None:
+            return False
+
+        changed = False
+        midIds = steps[1:-1]
+
+        # 1) 始点が終点より後ろに来たら始点と終点を入れ替える
+        if start.beat > end.beat:
+            self._swapNoteGeometry(start, end)
+            changed = True
+
+        # 2) 中間点（コネクター）を beat 順に整列する
+        midIds.sort(key=lambda i: byId[i].beat)
+
+        # 3) 始点が最初の中継点より後ろ／終点が最後の中継点より前なら入れ替える
+        if midIds:
+            firstMid = byId[midIds[0]]
+            if start.beat > firstMid.beat:
+                self._swapNoteGeometry(start, firstMid)
+                changed = True
+                midIds.sort(key=lambda i: byId[i].beat)
+            lastMid = byId[midIds[-1]]
+            if end.beat < lastMid.beat:
+                self._swapNoteGeometry(end, lastMid)
+                changed = True
+                midIds.sort(key=lambda i: byId[i].beat)
+
+        # 始点・中間点・終点の順で steps を再構成する
+        longNote.steps[:] = [startId] + midIds + [endId]
+        return changed
+
+    def _correctLongNoteStepsAfterDrag(self):
+        """ドラッグ終了後、影響を受けたロングノーツのステップ範囲を補正する。"""
+        changed = False
+        for longNote in self.editing.chart.longNotes:
+            if any(stepId in self.draggingNoteIds for stepId in longNote.steps) and (
+                self._ensureLongNoteStepsInRange(longNote)
+            ):
+                changed = True
+        if changed:
+            self.editing.chart.notes.sort(key=lambda n: n.beat)
+
+    def _clampSkyKnotsAfterDrag(self):
+        """アンカーノーツのドラッグで本体がknotより前に来たらknotをクランプする。"""
+        seen: set[int] = set()
+        changed = False
+        for note in self.editing.chart.notes:
+            if note.id not in self.draggingNoteIds:
+                continue
+            skyNote = self.editing.skyNoteOf(note)
+            if skyNote is None or skyNote.id in seen:
+                continue
+            seen.add(skyNote.id)
+            backBeat = self._skyBodyBackBeat(note)
+            noteChanged = False
+            for floating in skyNote.floatings:
+                if floating.beat > backBeat:
+                    floating.beat = backBeat
+                    noteChanged = True
+            if noteChanged:
+                skyNote.floatings.sort(key=lambda f: f.beat)
+                changed = True
+        if changed:
+            self.skyKnotsChanged.emit()
+
     def attachSkyNoteToSelection(self):
         """選択ノーツにスカイノーツを付ける（通常/ロングで同じ規則）"""
         for note in list(self.editing.selectedNotes):
@@ -1714,6 +1800,21 @@ class ChartViewWidget(QWidget):
         anchor = self._skyAnchorNote(note)
         return anchor.beat, anchor.lane + anchor.width / 2
 
+    def _skyBodyBackBeat(self, note: Note) -> float:
+        """スカイノーツの本体最後端のbeat（knotはこれより後ろに置けない）。
+
+        通常ノーツは自身のbeat、ロングノーツは終点のbeatが上限になる。
+        """
+        longNote = self._longNoteContaining(note)
+        if longNote is not None and len(longNote.steps) >= 2:
+            end = next(
+                (n for n in self.editing.chart.notes if n.id == longNote.steps[-1]),
+                None,
+            )
+            if end is not None:
+                return end.beat
+        return note.beat
+
     def addKnot(self):
         """選択スカイノーツにknotを追加（中央レーン・次のビートスナップ位置）"""
         note, skyNote = self.editing.selectedSkyNote()
@@ -1722,15 +1823,20 @@ class ChartViewWidget(QWidget):
 
         anchorBeat, anchorLane = self._skyAnchor(note)
         step = self._beatSnapStep()
+        # knotは本体最後端より後ろ（大きいbeat）には置けない
+        backBeat = self._skyBodyBackBeat(note)
 
         if skyNote.floatings:
             # 既存のどのknotとも被らない「次のスナップ位置」へ進める
             beat = max(f.beat for f in skyNote.floatings) + step
             beat = self.snapBeat(beat)
-            while any(abs(f.beat - beat) < 1e-6 for f in skyNote.floatings):
-                beat = self.snapBeat(beat + step)
+            beat = min(beat, backBeat)
+            # 上限クランプ後に既存knotと被る位置なら追加しない
+            if any(abs(f.beat - beat) < 1e-6 for f in skyNote.floatings):
+                return
         else:
             beat = self.snapBeat(anchorBeat)
+            beat = min(beat, backBeat)
 
         lane = max(self._minLane(), min(self._maxLane(), anchorLane))
         skyNote.floatings.append(SkyNoteFloating(beat=beat, lane=lane, positionY=0.0))
@@ -1948,6 +2054,9 @@ class ChartViewWidget(QWidget):
                 )
                 rawBeat = self.getBeatFromYPoint(event.pos().y())
                 knot.beat = rawBeat if noSnap else self.snapBeat(rawBeat)
+                # knotは本体最後端より後ろ（大きいbeat）には置けない
+                backBeat = self._skyBodyBackBeat(note)
+                knot.beat = min(knot.beat, backBeat)
                 rawLane = self.getLaneFromXPoint(event.pos().x())
                 lane = rawLane if noSnap else self.snapLane(rawLane)
                 knot.lane = max(self._minLane(), min(self._maxLane(), lane))
@@ -2298,6 +2407,10 @@ class ChartViewWidget(QWidget):
                         and note.flickType == FlickType.none
                     ):
                         note.flickType = FlickType.up
+                # ドラッグでロングノーツのステップが範囲外に出たら補正（MMW相当）
+                if self.dragMoved:
+                    self._correctLongNoteStepsAfterDrag()
+                    self._clampSkyKnotsAfterDrag()
                 self.draggingNoteIds.clear()
                 self.dragStartPos = None
                 self.dragStartBeats.clear()
@@ -2392,6 +2505,61 @@ class ChartViewWidget(QWidget):
                 removedLongNotes.add(longNote.id)
             self._removeNote(note)
         self.editing.selectedNotes.clear()
+        self.noteSelectionChanged.emit()
+        self.onChartChanged()
+
+    def _canSplitSelection(self) -> bool:
+        """選択が「ロングノーツの中継点1つ」なら切断可能（MMWのSplit Hold条件）。"""
+        if len(self.editing.selectedNotes) != 1:
+            return False
+        note = self.editing.selectedNotes[0]
+        longNote = self._longNoteContaining(note)
+        if longNote is None or len(longNote.steps) < 3:
+            return False
+        # 始点・終点以外（中継点）でのみ分割できる
+        pos = longNote.steps.index(note.id)
+        return 0 < pos < len(longNote.steps) - 1
+
+    def splitSelectedLongNote(self):
+        """選択中の中継点でロングノーツを2つに切断する（MMW4CCの「切断」相当）。
+
+        中継点ノーツを消費し、その位置に「前半の終点」「後半の始点」の2ノーツを
+        新設する。後半のステップは新設したロングノーツへ移す。
+        """
+        if not self._canSplitSelection():
+            return
+        note = self.editing.selectedNotes[0]
+        newNotes = self.editing.splitLongNoteAt(note)
+        if not newNotes:
+            return
+
+        # 選択は新設した2ノーツへ（MMW準拠）
+        self.editing.selectedNotes = newNotes
+        self.noteSelectionChanged.emit()
+        self.onChartChanged()
+
+    def _canConnectSelection(self) -> bool:
+        """選択が「前半の終点＋後半の始点」の2つなら連結可能（MMWのConnect条件）。"""
+        if len(self.editing.selectedNotes) != 2:
+            return False
+        note1, note2 = self.editing.selectedNotes
+        return self.editing.canConnectNotes(note1, note2)
+
+    def connectSelectedLongNotes(self):
+        """選択中の2つのロングノーツを連結して1つにする（MMW4CCの「連結」相当）。
+
+        前半の終点ノーツと後半の始点ノーツを消費し、同じ位置に2つの中継点
+        ノーツを新設する。後半のステップは前半のロングノーツへ移す。
+        """
+        if not self._canConnectSelection():
+            return
+        note1, note2 = self.editing.selectedNotes
+        newNotes = self.editing.connectLongNotes(note1, note2)
+        if not newNotes:
+            return
+
+        # 選択は新設した2ノーツへ（MMW準拠）
+        self.editing.selectedNotes = newNotes
         self.noteSelectionChanged.emit()
         self.onChartChanged()
 
@@ -2636,6 +2804,19 @@ class ChartViewWidget(QWidget):
         selectAllAction = menu.addAction("全て選択", self.selectAllNotes)
         selectAllAction.setEnabled(bool(self.editing.chart.notes))
 
+        # 切断/連結は可能なときだけ表示し、上下に区切り線を入れる
+        canSplit = self._canSplitSelection()
+        canConnect = self._canConnectSelection()
+        if canSplit or canConnect:
+            menu.addSeparator()
+            if canSplit:
+                splitAction = menu.addAction("切断")
+                splitAction.triggered.connect(self.splitSelectedLongNote)
+            if canConnect:
+                connectAction = menu.addAction("連結")
+                connectAction.triggered.connect(self.connectSelectedLongNotes)
+            menu.addSeparator()
+
         # イベント矩形の上なら「削除」でイベント削除、それ以外はノーツ削除
         onEvent = any(rect.contains(localPos) for _, rect in self.eventRects)
         deleteAction = menu.addAction("削除")
@@ -2799,6 +2980,21 @@ class ChartViewWidget(QWidget):
         changes.sort(key=lambda c: c.beat)
         self.update()
 
+    def _resolveConnectorBeat(
+        self, startBeat: float, endBeat: float, rawBeat: float, noSnap: bool
+    ) -> float | None:
+        """中間点のbeatを確定する。始点と終点の間に収まらなければ None。
+
+        スナップ有効時: グリッドに丸めた結果が「始点 < beat < 終点」の範囲に
+        無ければ（＝始点・終点が同一スナップ区間内）置けない。
+        スナップ無視時: スナップせず生値をそのまま使い、始点・終点以外なら
+        どこにでも置ける（端点ちょうどは不可）。
+        """
+        insertBeat = rawBeat if noSnap else self.snapBeat(rawBeat)
+        if not (startBeat + 1e-6 < insertBeat < endBeat - 1e-6):
+            return None
+        return insertBeat
+
     def addLongNoteConnector(self, pos: QPoint, noSnap: bool = False):
         """ロングノーツの台形クリックで支点（コネクター）を追加"""
         # クリック位置の beat/lane を計算（カーソルがノーツ中心に来るように）
@@ -2856,8 +3052,13 @@ class ChartViewWidget(QWidget):
             # Y座標から beat を求める（台形の上下方向）
             t = (pos.y() - startY) / (endY - startY) if endY != startY else 0
             t = max(0.0, min(1.0, t))
-            insertBeat = startNote.beat + t * (endNote.beat - startNote.beat)
-            insertBeat = insertBeat if noSnap else self.snapBeat(insertBeat)
+            rawInsertBeat = startNote.beat + t * (endNote.beat - startNote.beat)
+            insertBeat = self._resolveConnectorBeat(
+                startNote.beat, endNote.beat, rawInsertBeat, noSnap
+            )
+            if insertBeat is None:
+                # 始点・終点が同一スナップ区間内だと中間点を置けない
+                continue
 
             # X座標から lane を求める（台形の左右方向）
             # 上下で線形補間

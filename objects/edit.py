@@ -3,11 +3,26 @@ from enum import Enum
 from typing import Any, Literal
 
 from objects.chart import Chart, ensureLayers
-from objects.note import Change, Layer, LongNote, Note, NoteFlag, SkyNote
+from objects.note import (
+    Change,
+    CurveType,
+    FlickType,
+    Layer,
+    LongNote,
+    Note,
+    NoteFlag,
+    SkyNote,
+)
 from objects.types import FixedInteger
 
 ActionType = Literal[
-    "note_place", "note_remove", "long_note_remove", "sky_place", "sky_remove"
+    "note_place",
+    "note_remove",
+    "long_note_remove",
+    "long_note_split",
+    "long_note_connect",
+    "sky_place",
+    "sky_remove",
 ]
 
 
@@ -30,6 +45,50 @@ class LongNoteAction(Action):
 
     data: LongNote
     notes: list[Note]
+    skyNote: SkyNote | None = None
+
+
+@dataclass(kw_only=True)
+class LongNoteSplitAction(Action):
+    """ロングノーツを中継点（コネクター）で2つに分割する操作（MMWの「切断」相当）。
+
+    data: 分割される元のロングノーツ（ライブ参照。steps は分割で変化する）
+    originalSteps: 分割前の steps（undo で復元する）
+    firstHalfSteps: 分割後の前半ロングノーツの steps（redo で適用する）
+    newLongNote: 新設する後半のロングノーツ
+    newNotes: 新設したノーツ（[前半の終点, 後半の始点]）
+    removedNote: 分割に使用した中継点ノーツ（削除される）
+    skyNote: 元ロングノーツに紐づくスカイノーツ（あれば）
+    """
+
+    data: LongNote
+    originalSteps: list[int]
+    firstHalfSteps: list[int]
+    newLongNote: LongNote
+    newNotes: list[Note]
+    removedNote: Note
+    skyNote: SkyNote | None = None
+
+
+@dataclass(kw_only=True)
+class LongNoteConnectAction(Action):
+    """2つのロングノーツを連結して1つにする操作（MMWの「連結」相当）。
+
+    data: 連結後に残る元のロングノーツ（ライブ参照。steps は連結で変化する）
+    originalSteps: 連結前の steps（undo で復元する）
+    mergedSteps: 連結後の steps（redo で適用する）
+    removedLongNote: 連結で削除される後半のロングノーツ
+    removedNotes: 削除されるノーツ（[前半の終点, 後半の始点]）
+    newNotes: 新設する中継点ノーツ（[前半終点位置, 後半始点位置]）
+    skyNote: 後半ロングノーツに紐づくスカイノーツ（あれば）
+    """
+
+    data: LongNote
+    originalSteps: list[int]
+    mergedSteps: list[int]
+    removedLongNote: LongNote
+    removedNotes: list[Note]
+    newNotes: list[Note]
     skyNote: SkyNote | None = None
 
 
@@ -166,6 +225,200 @@ class EditingChart:
                 return skyNote
         return None
 
+    def splitLongNoteAt(self, note: Note) -> list[Note] | None:
+        """ロングノーツの中継点ノーツでロングノーツを2つに分割する。
+
+        MMW4CCの「切断」(Split Hold) 相当。note を消費し、その位置に
+        「前半の終点」「後半の始点」の2ノーツを新設する。後半のステップは
+        新設したロングノーツへ移す。成功したら新設2ノーツを返し、
+        分割できなければ None を返す。
+        """
+        longNote = next(
+            (ln for ln in self.chart.longNotes if note.id in ln.steps), None
+        )
+        if longNote is None or len(longNote.steps) < 3:
+            return None
+        pos = longNote.steps.index(note.id)
+        # 始点・終点以外（中継点）でのみ分割できる
+        if pos <= 0 or pos >= len(longNote.steps) - 1:
+            return None
+        startNote = next(
+            (n for n in self.chart.notes if n.id == longNote.steps[0]), None
+        )
+        if startNote is None:
+            return None
+
+        originalSteps = list(longNote.steps)
+
+        # 分割位置に「前半の終点」ノーツを新設（終点の曲線は描画に使われない）
+        newEndId = self.nextNoteId
+        self.nextNoteId += 1
+        newEndNote = Note(
+            id=newEndId,
+            beat=note.beat,
+            lane=note.lane,
+            width=note.width,
+            curveType=CurveType.linear,
+            flickType=FlickType.none,
+            flag=NoteFlag.longNote,
+            layer=startNote.layer,
+            skyNote=0,
+        )
+
+        # 分割位置に「後半の始点」ノーツを新設（中継点から先の曲線を踏襲）
+        newStartId = self.nextNoteId
+        self.nextNoteId += 1
+        newStartNote = Note(
+            id=newStartId,
+            beat=note.beat,
+            lane=note.lane,
+            width=note.width,
+            curveType=note.curveType,
+            flickType=FlickType.none,
+            flag=NoteFlag.longNote,
+            layer=startNote.layer,
+            skyNote=0,
+        )
+
+        # 後半のロングノーツを新設（始点は新設、以降は元の中継点以降のステップ）
+        newLongNote = LongNote(
+            id=self.nextNoteId,
+            skyNote=0,
+            steps=[newStartId] + originalSteps[pos + 1 :],
+        )
+        self.nextNoteId += 1
+
+        # 前半は元のロングノーツを短くして終点を新設ノーツに差し替える
+        firstHalfSteps = originalSteps[:pos] + [newEndId]
+
+        skyNote = self.longNoteSkyNote(longNote)
+        self.pushAction(
+            LongNoteSplitAction(
+                type="long_note_split",
+                data=longNote,
+                originalSteps=originalSteps,
+                firstHalfSteps=firstHalfSteps,
+                newLongNote=newLongNote,
+                newNotes=[newEndNote, newStartNote],
+                removedNote=note,
+                skyNote=skyNote,
+            )
+        )
+        return [newEndNote, newStartNote]
+
+    def canConnectNotes(self, note1: Note, note2: Note) -> bool:
+        """2ノーツがロングノーツの連結（前半の終点＋後半の始点）に使えるか。
+
+        MMW4CCの selectionCanConnect 相当。異なるロングノーツの終点と始点で、
+        終点が始点より前（または同時刻）のときだけ連結できる。
+        """
+        if note1.id == note2.id:
+            return False
+        ln1 = next(
+            (ln for ln in self.chart.longNotes if note1.id in ln.steps), None
+        )
+        ln2 = next(
+            (ln for ln in self.chart.longNotes if note2.id in ln.steps), None
+        )
+        if ln1 is None or ln2 is None or ln1.id == ln2.id:
+            return False
+        if len(ln1.steps) < 2 or len(ln2.steps) < 2:
+            return False
+
+        # 一方は終点(steps[-1])、他方は始点(steps[0])でなければならない
+        if ln1.steps[-1] == note1.id and ln2.steps[0] == note2.id:
+            endNote, startNote = note1, note2
+        elif ln2.steps[-1] == note2.id and ln1.steps[0] == note1.id:
+            endNote, startNote = note2, note1
+        else:
+            return False
+
+        # 終点が始点より前（または同時刻）でなければならない
+        return endNote.beat <= startNote.beat + 1e-6
+
+    def connectLongNotes(self, note1: Note, note2: Note) -> list[Note] | None:
+        """2つのロングノーツを連結して1つにする（MMW4CCの「連結」相当）。
+
+        前半の終点ノーツと後半の始点ノーツを消費し、同じ位置に2つの中継点
+        ノーツを新設する。後半のステップは前半のロングノーツへ移す。
+        成功したら新設2ノーツを返し、連結できなければ None を返す。
+        """
+        if not self.canConnectNotes(note1, note2):
+            return None
+
+        ln1 = next(ln for ln in self.chart.longNotes if note1.id in ln.steps)
+        ln2 = next(ln for ln in self.chart.longNotes if note2.id in ln.steps)
+        if ln1.steps[-1] == note1.id and ln2.steps[0] == note2.id:
+            endNote, startNote = note1, note2
+            earlierHold, laterHold = ln1, ln2
+        else:
+            endNote, startNote = note2, note1
+            earlierHold, laterHold = ln2, ln1
+
+        earlierStart = next(
+            (n for n in self.chart.notes if n.id == earlierHold.steps[0]), None
+        )
+        if earlierStart is None:
+            return None
+
+        originalSteps = list(earlierHold.steps)
+        laterSteps = list(laterHold.steps)
+
+        # 前半の終点位置に新設する中継点（直線で繋ぐ）
+        newMid1Id = self.nextNoteId
+        self.nextNoteId += 1
+        newMid1 = Note(
+            id=newMid1Id,
+            beat=endNote.beat,
+            lane=endNote.lane,
+            width=endNote.width,
+            curveType=CurveType.linear,
+            flickType=FlickType.none,
+            flag=NoteFlag.longNote,
+            layer=earlierStart.layer,
+            skyNote=0,
+        )
+
+        # 後半の始点位置に新設する中継点（後半始点の曲線・種類を踏襲）
+        newMid2Id = self.nextNoteId
+        self.nextNoteId += 1
+        newMid2 = Note(
+            id=newMid2Id,
+            beat=startNote.beat,
+            lane=startNote.lane,
+            width=startNote.width,
+            curveType=startNote.curveType,
+            flickType=FlickType.none,
+            flag=NoteFlag.longNote,
+            layer=earlierStart.layer,
+            skyNote=0,
+            longNoteStep=startNote.longNoteStep,
+        )
+
+        # 前半のステップ（終点除く）＋新設2中継点＋後半のステップ（始点除く）
+        mergedSteps = (
+            originalSteps[:-1] + [newMid1Id, newMid2Id] + laterSteps[1:]
+        )
+        beatById = {n.id: n.beat for n in self.chart.notes}
+        beatById[newMid1Id] = newMid1.beat
+        beatById[newMid2Id] = newMid2.beat
+        mergedSteps.sort(key=lambda i: beatById[i])
+
+        laterSkyNote = self.longNoteSkyNote(laterHold)
+        self.pushAction(
+            LongNoteConnectAction(
+                type="long_note_connect",
+                data=earlierHold,
+                originalSteps=originalSteps,
+                mergedSteps=mergedSteps,
+                removedLongNote=laterHold,
+                removedNotes=[endNote, startNote],
+                newNotes=[newMid1, newMid2],
+                skyNote=laterSkyNote,
+            )
+        )
+        return [newMid1, newMid2]
+
     def skyNoteOf(self, note: Note) -> SkyNote | None:
         """ノーツに紐づくSkyNoteを返す（ロングノーツは本体に紐づく）"""
         if note.flag == NoteFlag.longNote:
@@ -286,6 +539,70 @@ class EditingChart:
                 ):
                     self.chart.skyNotes.append(action.skyNote)
 
+            self.chart.notes.sort(key=lambda n: n.beat)
+            return True
+        if isinstance(action, LongNoteSplitAction):
+            # ロングノーツを中継点で2分割する操作を適用/復元する
+            longNote = action.data
+            newLongNote = action.newLongNote
+            newNoteIds = {note.id for note in action.newNotes}
+            if redo:
+                longNote.steps[:] = list(action.firstHalfSteps)
+                if all(ln.id != newLongNote.id for ln in self.chart.longNotes):
+                    self.chart.longNotes.append(newLongNote)
+                self.chart.notes[:] = [
+                    n for n in self.chart.notes if n.id != action.removedNote.id
+                ]
+                for note in action.newNotes:
+                    if all(n.id != note.id for n in self.chart.notes):
+                        self.chart.notes.append(note)
+            else:
+                longNote.steps[:] = list(action.originalSteps)
+                self.chart.longNotes[:] = [
+                    ln for ln in self.chart.longNotes if ln.id != newLongNote.id
+                ]
+                self.chart.notes[:] = [
+                    n for n in self.chart.notes if n.id not in newNoteIds
+                ]
+                if all(n.id != action.removedNote.id for n in self.chart.notes):
+                    self.chart.notes.append(action.removedNote)
+            self.chart.notes.sort(key=lambda n: n.beat)
+            return True
+        if isinstance(action, LongNoteConnectAction):
+            # 2つのロングノーツを連結する操作を適用/復元する
+            longNote = action.data
+            removedLongNote = action.removedLongNote
+            removedIds = {note.id for note in action.removedNotes}
+            newNoteIds = {note.id for note in action.newNotes}
+            if redo:
+                longNote.steps[:] = list(action.mergedSteps)
+                self.chart.longNotes[:] = [
+                    ln for ln in self.chart.longNotes if ln.id != removedLongNote.id
+                ]
+                self.chart.notes[:] = [
+                    n for n in self.chart.notes if n.id not in removedIds
+                ]
+                for note in action.newNotes:
+                    if all(n.id != note.id for n in self.chart.notes):
+                        self.chart.notes.append(note)
+                if action.skyNote is not None:
+                    self.chart.skyNotes[:] = [
+                        s for s in self.chart.skyNotes if s.id != action.skyNote.id
+                    ]
+            else:
+                longNote.steps[:] = list(action.originalSteps)
+                if all(ln.id != removedLongNote.id for ln in self.chart.longNotes):
+                    self.chart.longNotes.append(removedLongNote)
+                for note in action.removedNotes:
+                    if all(n.id != note.id for n in self.chart.notes):
+                        self.chart.notes.append(note)
+                self.chart.notes[:] = [
+                    n for n in self.chart.notes if n.id not in newNoteIds
+                ]
+                if action.skyNote is not None and all(
+                    s.id != action.skyNote.id for s in self.chart.skyNotes
+                ):
+                    self.chart.skyNotes.append(action.skyNote)
             self.chart.notes.sort(key=lambda n: n.beat)
             return True
         if isinstance(action, SkyNoteAction):
