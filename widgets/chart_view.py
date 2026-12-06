@@ -169,6 +169,10 @@ class ChartViewWidget(QWidget):
         self.waveformRedrawClock = QElapsedTimer()
         self.waveformRedrawClock.start()
         self.audioDecoder: QtMultimedia.QAudioDecoder | None = None
+        # 波形フォールバック用（iOS 等で QAudioDecoder が mp3 を扱えない場合）
+        self._waveformPlayer: QtMultimedia.QMediaPlayer | None = None
+        self._waveformOutput: QtMultimedia.QAudioOutput | None = None
+        self._waveformBufferOutput: QtMultimedia.QAudioBufferOutput | None = None
         self.player.sourceChanged.connect(self.onSourceChanged)
 
         # 編集用
@@ -635,6 +639,15 @@ class ChartViewWidget(QWidget):
         if local.lower().endswith(".wav") and self._decodeWavWaveform(local):
             return
 
+        # QAudioDecoder がプラットフォーム的に非対応なら QMediaPlayer へフォールバック
+        try:
+            supported = QtMultimedia.QAudioDecoder.isSupported()
+        except BaseException:  # noqa: BLE001
+            supported = False
+        if not supported:
+            self._startWaveformFallback(url)
+            return
+
         decoder = QtMultimedia.QAudioDecoder(self)
         decoder.bufferReady.connect(self.onWaveformBuffer)
         decoder.finished.connect(self.onWaveformFinished)
@@ -707,12 +720,21 @@ class ChartViewWidget(QWidget):
         return True
 
     def stopWaveformDecode(self):
-        if self.audioDecoder is None:
-            return
+        if self.audioDecoder is not None:
+            self.audioDecoder.stop()
+            self.audioDecoder.deleteLater()
+            self.audioDecoder = None
 
-        self.audioDecoder.stop()
-        self.audioDecoder.deleteLater()
-        self.audioDecoder = None
+        if self._waveformPlayer is not None:
+            self._waveformPlayer.stop()
+            self._waveformPlayer.deleteLater()
+            self._waveformPlayer = None
+        if self._waveformOutput is not None:
+            self._waveformOutput.deleteLater()
+            self._waveformOutput = None
+        if self._waveformBufferOutput is not None:
+            self._waveformBufferOutput.deleteLater()
+            self._waveformBufferOutput = None
 
     def onWaveformBuffer(self):
         decoder = self.audioDecoder
@@ -725,6 +747,9 @@ class ChartViewWidget(QWidget):
         if not buffer.isValid():
             return
 
+        self._consumeWaveformBuffer(buffer)
+
+    def _consumeWaveformBuffer(self, buffer):
         fmt = buffer.format()
 
         match fmt.sampleFormat():
@@ -778,6 +803,73 @@ class ChartViewWidget(QWidget):
             self.waveformRedrawClock.restart()
             self.update()
 
+    def _startWaveformFallback(self, url: QUrl):
+        """QAudioDecoder が使えない環境で波形ピーグを作る。
+
+        まず CoreAudio (ExtAudioFile) で PCM へ高速デコードする。失敗した
+        場合のみ QMediaPlayer の音声バッファから波形を作る。
+        """
+        from objects.audio_decode import decode_to_pcm
+
+        pcm = None
+        if not url.isEmpty() and url.isLocalFile():
+            pcm = decode_to_pcm(url.toLocalFile())
+        if pcm is not None:
+            data, rate, channels = pcm
+            self._setWaveformFromInt16(data, rate, channels)
+            return
+
+        self.stopWaveformDecode()
+        player = QtMultimedia.QMediaPlayer(self)
+        output = QtMultimedia.QAudioOutput(self)
+        output.setVolume(0.0)  # 波形用なので音は出さない
+        player.setAudioOutput(output)
+        buffer_output = QtMultimedia.QAudioBufferOutput(self)
+        buffer_output.audioBufferReceived.connect(self._onWaveformBufferReceived)
+        player.audioBufferOutput = buffer_output
+        player.errorOccurred.connect(self._onWaveformPlayerError)
+        self._waveformPlayer = player
+        self._waveformOutput = output
+        self._waveformBufferOutput = buffer_output
+        player.setSource(url)
+        player.play()
+
+    def _setWaveformFromInt16(self, data: bytes, rate: int, channels: int):
+        if rate <= 0 or not data:
+            return
+        samples = array("h")
+        samples.frombytes(data)
+        channels = max(1, channels)
+        frames_per_bucket = max(1, round(rate * Const.WAVEFORM_BUCKET_SECONDS))
+        samples_per_bucket = frames_per_bucket * channels
+        bucket_count = len(samples) // samples_per_bucket
+
+        peaks = array("f")
+        max_peak = 0.0
+        for i in range(bucket_count):
+            chunk = samples[i * samples_per_bucket : (i + 1) * samples_per_bucket]
+            peak = max(abs(min(chunk)), abs(max(chunk))) / 32768
+            peak = min(peak, 1.0)
+            peaks.append(peak)
+            max_peak = max(max_peak, peak)
+
+        self.waveformPeaks = peaks
+        self.waveformMaxPeak = max_peak
+        if max_peak > 0:
+            self.waveformGain = min(1.0 / max_peak, 8.0)
+        self.waveformRedrawClock.restart()
+        self.update()
+
+    def _onWaveformBufferReceived(self, buffer):
+        if not buffer.isValid():
+            return
+        self._consumeWaveformBuffer(buffer)
+
+    def _onWaveformPlayerError(self, error, error_string: str):
+        from etc import diagnostics
+
+        diagnostics.log(f"[Waveform] QMediaPlayer error: {error} {error_string}\n")
+
     def onWaveformFinished(self):
         decoder = self.audioDecoder
 
@@ -797,7 +889,15 @@ class ChartViewWidget(QWidget):
         if decoder is None or self.sender() is not decoder:
             return
 
-        print(f"波形のデコードに失敗しました: {error} {decoder.errorString()}")
+        from etc import diagnostics
+
+        diagnostics.log(
+            f"[Waveform] QAudioDecoder failed: {error} {decoder.errorString()}\n"
+        )
+        # iOS / macOS の AVFoundation では mp3 等が FormatError になるため、
+        # QMediaPlayer から波形を作るフォールバックへ切り替える。
+        url = decoder.source()
+        self._startWaveformFallback(url)
 
     def onChartChanged(self):
         # オフセットが変わっていれば音源側へ反映（無音付加/トリム）

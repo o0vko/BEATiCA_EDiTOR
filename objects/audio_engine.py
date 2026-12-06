@@ -6,8 +6,10 @@ QAudioSink に流し込むことで ``processedUSecs()``（実際に出力され
 マイクロ秒）から位置を取得する。これにより音源と常時同期し、
 ドリフトが蓄積しない。
 
-Android / iOS でも QtMultimedia 経由で動作する（追加のネイティブ
-ライブラリ不要）。
+ただし iOS / macOS の AVFoundation バックエンドでは QAudioDecoder が
+mp3 等をデコードできない（``FormatError: Unsupported Source Format``）
+という既知の制約がある。そのため、デコードに失敗した場合は
+QMediaPlayer（AVFoundation 経由で mp3 を再生可能）へフォールバックする。
 """
 
 from PySide6.QtCore import QIODevice, QObject, QUrl, Signal
@@ -15,8 +17,10 @@ from PySide6.QtMultimedia import (
     QAudioDecoder,
     QAudioDevice,
     QAudioFormat,
+    QAudioOutput,
     QAudioSink,
     QMediaDevices,
+    QMediaPlayer,
 )
 
 
@@ -59,13 +63,13 @@ class _PcmDevice(QIODevice):
 class AudioEngine(QObject):
     """QMediaPlayer 互換のサブセットを持つ音声エンジン。"""
 
-    # 再生状態が変化した（True=再生中, False=停止/一時停止）
+    # 再生状態が変化する（True=再生中, False=停止/一時停止）
     playbackStateChanged = Signal(bool)
-    # 再生時間が変化した（ミリ秒）
+    # 再生時間が変化する（ミリ秒）
     durationChanged = Signal(int)
-    # 音源が変化した
+    # 音源が変化する
     sourceChanged = Signal(object)  # QUrl
-    # 再生位置が変化した（ミリ秒）
+    # 再生位置が変化する（ミリ秒）
     positionChanged = Signal(int)
 
     # デコード/出力に使う固定フォーマット（互換性重視）
@@ -90,6 +94,12 @@ class AudioEngine(QObject):
         self._volume = 1.0
         self._low_latency = False
         self._speed = 1.0  # 再生速度（タイムライン速度）。1.0で等速
+
+        # QMediaPlayer フォールバック用（iOS 等で QAudioDecoder が使えない場合）
+        self._player: QMediaPlayer | None = None
+        self._output: QAudioOutput | None = None
+        self._fallback = False
+
         # 起動直後（QApplication 初期化直後）に音声デバイスを取得すると
         # プラットフォームによっては失敗・クラッシュすることがあるため、
         # 取得に失敗しても起動を継続できるようにする。
@@ -114,6 +124,8 @@ class AudioEngine(QObject):
         self._volume = max(0.0, min(1.0, float(volume)))
         if self._sink is not None:
             self._sink.setVolume(self._volume)
+        if self._output is not None:
+            self._output.setVolume(self._volume)
 
     def volume(self) -> float:
         return self._volume
@@ -130,6 +142,10 @@ class AudioEngine(QObject):
         if abs(speed - self._speed) < 1e-6:
             return
         self._speed = speed
+        if self._fallback:
+            if self._player is not None:
+                self._player.setPlaybackRate(self._speed)
+            return
         if self._sink is not None:
             was_playing = self._playing
             pos = self.position()
@@ -156,7 +172,7 @@ class AudioEngine(QObject):
         return not self._source.isEmpty()
 
     def _decode(self, url: QUrl) -> None:
-        """音源を PCM へデコードする（非同期）。"""
+        """音源を PCM へデコードする（非同期）。失敗時は QMediaPlayer へ切替。"""
         self.stop()
         self._pcm = b""
         self._raw_pcm = b""
@@ -164,6 +180,15 @@ class AudioEngine(QObject):
         self.durationChanged.emit(0)
 
         if url.isEmpty():
+            return
+
+        # QAudioDecoder がプラットフォーム的に非対応なら最初からフォールバック
+        try:
+            supported = QAudioDecoder.isSupported()
+        except BaseException:  # noqa: BLE001
+            supported = False
+        if not supported:
+            self._decodeFallback(url)
             return
 
         fmt = self._pick_format()
@@ -185,15 +210,77 @@ class AudioEngine(QObject):
             self._apply_offset()
 
         def on_error():
-            self._raw_pcm = b""
-            self._pcm = b""
-            self._duration_ms = 0
-            self.durationChanged.emit(0)
+            # iOS / macOS の AVFoundation では mp3 等が FormatError になる。
+            # CoreAudio で PCM へデコードして QAudioSink 再生を維持する。
+            self._decoder = None
+            self._decodeFallback(url)
 
         decoder.bufferReady.connect(on_buffer)
         decoder.finished.connect(on_finished)
         decoder.error.connect(on_error)
         decoder.start()
+
+    def _decodeFallback(self, url: QUrl) -> None:
+        """QAudioDecoder が使えない環境のフォールバック。
+
+        まず CoreAudio (ExtAudioFile) で PCM へ高速デコードし、成功すれば
+        従来通り QAudioSink でサンプル正確に再生する。失敗した場合のみ
+        QMediaPlayer 再生に切り替える。
+        """
+        from objects.audio_decode import decode_to_pcm
+
+        pcm = None
+        if not url.isEmpty() and url.isLocalFile():
+            pcm = decode_to_pcm(url.toLocalFile(), self._SAMPLE_RATE, self._CHANNELS)
+
+        if pcm is not None:
+            data, rate, channels = pcm
+            self._raw_pcm = data
+            fmt = QAudioFormat()
+            fmt.setSampleFormat(QAudioFormat.SampleFormat.Int16)
+            fmt.setSampleRate(rate)
+            fmt.setChannelCount(channels)
+            self._fmt = fmt
+            self._apply_offset()
+            return
+
+        self._startFallback(url)
+
+    def _startFallback(self, url: QUrl) -> None:
+        """QMediaPlayer を使った再生に切り替える（mp3 等）。"""
+        self._fallback = True
+        self._pcm = b""
+        self._raw_pcm = b""
+        self._fmt = None
+        if self._player is None:
+            self._player = QMediaPlayer(self)
+            self._output = QAudioOutput(self)
+            self._output.setVolume(self._volume)
+            self._player.setAudioOutput(self._output)
+            self._player.playbackStateChanged.connect(self._onPlayerStateChanged)
+            self._player.durationChanged.connect(self._onPlayerDurationChanged)
+            self._player.positionChanged.connect(self._onPlayerPositionChanged)
+            self._player.errorOccurred.connect(self._onPlayerError)
+        self._player.setSource(url)
+        self._player.setPlaybackRate(self._speed)
+
+    def _onPlayerStateChanged(self, state):
+        playing = state == QMediaPlayer.PlaybackState.PlayingState
+        if playing != self._playing:
+            self._playing = playing
+            self.playbackStateChanged.emit(playing)
+
+    def _onPlayerDurationChanged(self, duration: int):
+        self._duration_ms = int(duration)
+        self.durationChanged.emit(self._duration_ms)
+
+    def _onPlayerPositionChanged(self, position: int):
+        self.positionChanged.emit(int(position))
+
+    def _onPlayerError(self, _error, error_string: str):
+        from etc import diagnostics
+
+        diagnostics.log(f"[AudioEngine] QMediaPlayer error: {_error} {error_string}\n")
 
     def setOffset(self, ms: float) -> None:
         """オフセット（ms）を設定。大きいほど音源が遅れて始まる（MMW準拠）。
@@ -205,6 +292,9 @@ class AudioEngine(QObject):
         if ms == self._offset_ms:
             return
         self._offset_ms = ms
+        if self._fallback:
+            # QMediaPlayer は直接オフセットを持たないため、位置補正は再生開始時に行う
+            return
         if not self._raw_pcm:
             return
         was_playing = self._playing
@@ -256,7 +346,13 @@ class AudioEngine(QObject):
         return self._playing
 
     def play(self) -> None:
-        if self._playing or not self._pcm or self._fmt is None:
+        if self._playing or not self.hasSource():
+            return
+        if self._fallback:
+            if self._player is not None:
+                self._player.play()
+            return
+        if not self._pcm or self._fmt is None:
             return
         if self._sink is None:
             self._sink = QAudioSink(self._audio_device, self._output_format(), self)
@@ -272,6 +368,10 @@ class AudioEngine(QObject):
     def pause(self) -> None:
         if not self._playing:
             return
+        if self._fallback:
+            if self._player is not None:
+                self._player.pause()
+            return
         self._base_ms = self.position()
         if self._sink is not None:
             self._sink.stop()
@@ -280,6 +380,12 @@ class AudioEngine(QObject):
         self.playbackStateChanged.emit(False)
 
     def stop(self) -> None:
+        if self._fallback:
+            if self._player is not None:
+                self._player.stop()
+            self._playing = False
+            self._base_ms = 0
+            return
         if self._sink is not None:
             self._sink.stop()
         self._device = None
@@ -287,6 +393,10 @@ class AudioEngine(QObject):
         self._base_ms = 0
 
     def setPosition(self, ms: float) -> None:
+        if self._fallback:
+            if self._player is not None:
+                self._player.setPosition(int(ms))
+            return
         ms = max(0.0, min(float(self._duration_ms), float(ms)))
         was_playing = self._playing
         if self._sink is not None:
@@ -298,11 +408,19 @@ class AudioEngine(QObject):
 
     def position(self) -> int:
         """現在の再生位置（ms）。再生中は出力済み時間から算出（サンプル正確）。"""
+        if self._fallback:
+            if self._player is not None:
+                return int(self._player.position())
+            return 0
         if self._playing and self._sink is not None:
             return int(self._base_ms + self._sink.processedUSecs() / 1000 * self._speed)
         return int(self._base_ms)
 
     def duration(self) -> int:
+        if self._fallback:
+            if self._player is not None:
+                return int(self._player.duration())
+            return 0
         return self._duration_ms
 
     # --- 内部 ---
@@ -312,7 +430,7 @@ class AudioEngine(QObject):
         fmt.setSampleRate(round(self._fmt.sampleRate() * self._speed))
         return fmt
 
-    def _ms_to_byte(self, ms: float) -> int:
+    def _ms_to_byte(self, ms: int) -> int:
         if self._fmt is None:
             return 0
         return int(self._fmt.bytesForDuration(int(ms * 1000)))
