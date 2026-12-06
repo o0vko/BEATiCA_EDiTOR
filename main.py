@@ -194,14 +194,17 @@ class MainWindow(QMainWindow):
         viewMenu = QMenu("表示", self)
         menubar.addMenu(viewMenu)
         self._viewMenuActions: dict[object, QAction] = {}
-        if self._useInnerTabs:
-            # モバイル: 内側タブの切替（正面図はメニューに含めない）
+        if self._mobileTabMode or self._mobileSplitterMode:
+            # モバイル: 内側タブの切替
             viewActionGroup = QActionGroup(self)
             viewActionGroup.setExclusive(True)
-            for index, label in (
-                (0, "タイムライン"),
-                (2, "詳細"),
-            ):
+            if self._mobileTabMode:
+                # 3タブ: タイムライン / 詳細（正面図はメニューに含めない）
+                tab_items = ((0, "タイムライン"), (2, "詳細"))
+            else:
+                # スプリッタ: タイムライン / 正面図（詳細は右側で常時表示）
+                tab_items = ((0, "タイムライン"), (1, "正面図"))
+            for index, label in tab_items:
                 action = QAction(label, self)
                 action.setCheckable(True)
                 action.triggered.connect(
@@ -801,9 +804,13 @@ class MainWindow(QMainWindow):
         self.mobileDetailsMode = str(
             QSettings("BEATiCA", "EDiTOR").value("ui/mobileDetails", "tab")
         )
-        # スマホで詳細をタブ表示するときだけ内側タブを使う。
-        # "splitter" や PC ではスプリッタ表示にする。
-        self._useInnerTabs = self.uiType == "mobile" and self.mobileDetailsMode == "tab"
+        # スマホの詳細表示: タブ（3タブ）かスプリッタ（タイムライン/正面図はタブ＋詳細）か
+        self._mobileTabMode = (
+            self.uiType == "mobile" and self.mobileDetailsMode == "tab"
+        )
+        self._mobileSplitterMode = (
+            self.uiType == "mobile" and self.mobileDetailsMode == "splitter"
+        )
 
         # タイムラインタブ: 各タブがタイムライン/正面図/詳細の内側タブを持つ
         self.timelineTabs: list[TimelineTab] = []
@@ -841,7 +848,7 @@ class MainWindow(QMainWindow):
         """新しいタイムラインタブ（タイムライン/正面図/詳細）を追加する。"""
         previous = getattr(self, "_activeTimelineTab", None)
         tab = self._createTimelineTab()
-        if previous is not None and not self._useInnerTabs:
+        if previous is not None and self.uiType != "mobile":
             # PC はスプリッタ表示のオンオフを現在のタブに合わせる
             for kind in ("timeline", "front", "details"):
                 tab.setViewVisible(kind, previous.isViewVisible(kind))
@@ -937,7 +944,7 @@ class MainWindow(QMainWindow):
         tab = getattr(self, "_activeTimelineTab", None)
         if not actions or tab is None:
             return
-        if self._useInnerTabs:
+        if self.uiType == "mobile":
             if tab.innerTabs is None:
                 return
             action = actions.get(tab.innerTabs.currentIndex())

@@ -73,8 +73,11 @@ class TimelineTab(QWidget):
         self.innerTabs: QTabWidget | None = None
         if uiType == "mobile" and mobileDetailsMode == "tab":
             self._buildInnerTabs(layout)
+        elif uiType == "mobile":
+            # スマホのスプリッタ: タイムライン/正面図はタブ、詳細は右側スプリッタ
+            self._buildMobileSplitter(layout)
         else:
-            # PC、およびスマホでスプリッタ表示を選んだ場合
+            # PC
             self._buildSplitters(layout)
         if uiType == "mobile":
             # 詳細内のスクロール領域をスワイプで動かせるようにする
@@ -128,6 +131,26 @@ class TimelineTab(QWidget):
         layout.addWidget(self.innerTabs)
         # 内側タブ切替でタイムライン幅・正面図タイマーを更新
         self.innerTabs.currentChanged.connect(self._onInnerTabChanged)
+
+    def _buildMobileSplitter(self, layout: QVBoxLayout):
+        """モバイル: タイムライン/正面図はタブ、詳細は右側のスプリッタ。"""
+        self.innerTabs = QTabWidget()
+        self._innerTimelineIndex = self.innerTabs.addTab(
+            self.scrollArea, "タイムライン"
+        )
+        self._innerFrontIndex = self.innerTabs.addTab(self.frontViewArea, "正面図")
+        self._innerDetailsIndex = None
+        self.innerTabs.currentChanged.connect(self._onInnerTabChanged)
+
+        splitter = QSplitter(Qt.Orientation.Horizontal)
+        splitter.addWidget(self.innerTabs)
+        splitter.addWidget(self.detailsView)
+        splitter.setStretchFactor(0, 3)
+        splitter.setStretchFactor(1, 1)
+        splitter.setSizes(
+            [int(Const.WINDOW_WIDTH * 0.6), int(Const.WINDOW_WIDTH * 0.4)]
+        )
+        layout.addWidget(splitter)
 
     def _buildSplitters(self, layout: QVBoxLayout):
         """PC: タイムライン＋正面図の縦スプリッタと詳細の横スプリッタ。"""

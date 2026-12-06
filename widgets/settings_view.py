@@ -105,7 +105,7 @@ class SettingsDialog(QDialog):
         # スマホUIでの詳細の表示方法（タブ/スプリッタ）。次回起動から反映。
         self.mobileDetailsCombo = QComboBox()
         self.mobileDetailsCombo.addItem("タブ (タイムライン/正面図/詳細)", "tab")
-        self.mobileDetailsCombo.addItem("スプリッタ (上下+左右分割)", "splitter")
+        self.mobileDetailsCombo.addItem("スプリッタ (詳細を右に分割)", "splitter")
         currentMobileDetails = str(
             QSettings(SETTINGS_ORG, SETTINGS_APP).value("ui/mobileDetails", "tab")
         )
