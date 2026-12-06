@@ -247,6 +247,30 @@ def build_ios(config) -> None:
         if obj.is_file():
             obj.unlink()
 
+    # 不要なファイルを除去して IPA を軽量化する。
+    # Qt は実行ファイルへ静的リンクされている（Qt への動的依存は無い）ため、
+    # packages 配下の静的 Qt フレームワークやヘッダ、Python のテストスイートは
+    # 不要。これらを残すとサイドロ−ド時に「QtQuick.framework が保存できない」
+    # 等の展開/署名エラーや容量超過を招くことがある。
+    for pattern in (
+        "python/lib/python*/test",
+        "python/lib/python*/idlelib",
+        "python/lib/python*/tkinter",
+        "python/lib/python*/turtledemo",
+        "packages/PySide6/Qt/lib",
+        "packages/PySide6/Qt/include",
+        "packages/PySide6/Qt/libexec",
+    ):
+        for path in app_payload.glob(pattern):
+            if path.is_dir():
+                shutil.rmtree(path, ignore_errors=True)
+            elif path.is_file():
+                path.unlink()
+
+    for prl in app_payload.rglob("*.prl"):
+        if prl.is_file():
+            prl.unlink()
+
     ipa = ROOT / "dist" / f"{app_name}.ipa"
     if ipa.exists():
         ipa.unlink()
