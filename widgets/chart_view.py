@@ -127,6 +127,9 @@ class ChartViewWidget(QWidget):
 
         # タッチ用: ピンチズーム・長押しコンテキスト
         self.grabGesture(Qt.GestureType.PinchGesture)
+        # ピンチ開始時のズーム倍率（totalScaleFactor の基準）
+        self._pinchStartH: float | None = None
+        self._pinchStartV: float | None = None
         self.longPressTimer = QTimer(self)
         self.longPressTimer.setSingleShot(True)
         self.longPressTimer.setInterval(500)
@@ -505,18 +508,37 @@ class ChartViewWidget(QWidget):
         self.syncWidth()
 
     def event(self, event):
-        # ピンチズーム
+        # ピンチズーム（縦横同時）。totalScaleFactor で滑らかに拡大縮小する。
         if isinstance(event, QGestureEvent):
             pinch = event.gesture(Qt.GestureType.PinchGesture)
             if pinch is not None:
                 # ピンチ中は1本指スクロールの候補・慣性を止める
                 self._resetTouchScroll()
                 self._touchScrollFlingTimer.stop()
-            if pinch is not None and pinch.state() == Qt.GestureState.GestureUpdated:
-                scale = pinch.scaleFactor()
-                if scale and scale != 1.0:
-                    factor = 1.0 + (scale - 1.0) * 0.2
-                    self.zoomByFactor(factor)
+                state = pinch.state()
+                if state == Qt.GestureState.GestureStarted:
+                    self._pinchStartH = self.horizontalZoom
+                    self._pinchStartV = self.getZoomFactor()
+                    self.longPressTimer.stop()
+                    self.longPressPos = None
+                elif state == Qt.GestureState.GestureUpdated:
+                    total = pinch.totalScaleFactor()
+                    if (
+                        self._pinchStartH is not None
+                        and self._pinchStartV is not None
+                        and total
+                        and total != 1.0
+                    ):
+                        self.setZoomFactors(
+                            self._pinchStartH * total,
+                            self._pinchStartV * total,
+                        )
+                elif state in (
+                    Qt.GestureState.GestureFinished,
+                    Qt.GestureState.GestureCancelled,
+                ):
+                    self._pinchStartH = None
+                    self._pinchStartV = None
                 event.accept()
                 return True
         return super().event(event)
@@ -613,6 +635,23 @@ class ChartViewWidget(QWidget):
 
     def horizontalZoomBy(self, factor: float):
         self.setHorizontalZoom(self.horizontalZoom * factor)
+
+    def setZoomFactors(self, hFactor: float, vFactor: float):
+        """横・縦ズームを同時に設定（ピンチ用）。"""
+        h = max(Const.ZOOM_MIN, min(Const.ZOOM_MAX, float(hFactor)))
+        v = max(Const.ZOOM_MIN, min(Const.ZOOM_MAX, float(vFactor)))
+        newPps = Const.PIXELS_PER_SECOND * v
+        if (
+            abs(h - self.horizontalZoom) < 1e-6
+            and abs(newPps - self.pixelsPerSecond) < 1e-6
+        ):
+            return
+        self.horizontalZoom = h
+        self.laneWidth = Const.NOTE_WIDTH * h
+        self.pixelsPerSecond = newPps
+        self.syncWidth()
+        self.emitViewSettings()
+        self.update()
 
     def setZoomFactor(self, factor: float):
         """コンボボックス等からズーム倍率を設定"""
