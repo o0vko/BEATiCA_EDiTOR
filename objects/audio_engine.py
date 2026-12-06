@@ -12,7 +12,7 @@ mp3 等をデコードできない（``FormatError: Unsupported Source Format``�
 QMediaPlayer（AVFoundation 経由で mp3 を再生可能）へフォールバックする。
 """
 
-from PySide6.QtCore import QIODevice, QObject, QUrl, Signal
+from PySide6.QtCore import QBuffer, QByteArray, QIODevice, QObject, QUrl, Signal
 from PySide6.QtMultimedia import (
     QAudioDecoder,
     QAudioDevice,
@@ -22,42 +22,6 @@ from PySide6.QtMultimedia import (
     QMediaDevices,
     QMediaPlayer,
 )
-
-
-class _PcmDevice(QIODevice):
-    """QAudioSink に食わせる、バイト列を先頭から順に返すだけのデバイス。"""
-
-    def __init__(self, data: bytes, offset: int = 0, parent=None):
-        super().__init__(parent)
-        self._data = data
-        self._pos = offset
-        self.open(QIODevice.OpenModeFlag.ReadOnly)
-
-    def readData(self, maxSize: int) -> bytes:
-        if self._pos >= len(self._data):
-            return b""
-        chunk = self._data[self._pos : self._pos + maxSize]
-        self._pos += len(chunk)
-        return chunk
-
-    def writeData(self, _data: bytes) -> int:
-        return 0
-
-    def bytesAvailable(self) -> int:
-        return len(self._data) - self._pos
-
-    def isSequential(self) -> bool:
-        return True
-
-    def size(self) -> int:
-        return len(self._data)
-
-    def pos(self) -> int:
-        return self._pos
-
-    def seek(self, pos: int) -> bool:
-        self._pos = max(0, min(len(self._data), pos))
-        return True
 
 
 class AudioEngine(QObject):
@@ -75,7 +39,7 @@ class AudioEngine(QObject):
     # デコード/出力に使う固定フォーマット（互換性重視）
     _SAMPLE_RATE = 44100
     _CHANNELS = 2
-    _LOW_LATENCY_BUFFER = 4096
+    _LOW_LATENCY_BUFFER = 8192
     _DEFAULT_BUFFER = 16384
 
     def __init__(self, parent=None):
@@ -86,7 +50,7 @@ class AudioEngine(QObject):
         self._offset_ms = 0  # オフセット（ms）。大きいほど音源が遅れて始まる
         self._fmt: QAudioFormat | None = None
         self._sink: QAudioSink | None = None
-        self._device: _PcmDevice | None = None
+        self._device: QBuffer | None = None
         self._decoder: QAudioDecoder | None = None
         self._base_ms = 0  # 現在の start セッション開始位置（ms）
         self._playing = False
@@ -345,6 +309,12 @@ class AudioEngine(QObject):
     def isPlaying(self) -> bool:
         return self._playing
 
+    def _releaseDevice(self) -> None:
+        if self._device is not None:
+            self._device.close()
+            self._device.deleteLater()
+            self._device = None
+
     def play(self) -> None:
         if self._playing or not self.hasSource():
             return
@@ -360,8 +330,14 @@ class AudioEngine(QObject):
         self._sink.setBufferSize(
             self._LOW_LATENCY_BUFFER if self._low_latency else self._DEFAULT_BUFFER
         )
-        self._device = _PcmDevice(self._pcm, self._ms_to_byte(self._base_ms))
-        self._sink.start(self._device)
+        # C++ 実装の QBuffer を使う（Python の QIODevice は音声スレッドで
+        # GIL 競合を起こしアンダーラン＝プチプチ音の原因になる）。
+        buffer = QBuffer(self)
+        buffer.setData(QByteArray(self._pcm))
+        buffer.open(QIODevice.OpenModeFlag.ReadOnly)
+        buffer.seek(self._ms_to_byte(self._base_ms))
+        self._device = buffer
+        self._sink.start(buffer)
         self._playing = True
         self.playbackStateChanged.emit(True)
 
@@ -375,7 +351,7 @@ class AudioEngine(QObject):
         self._base_ms = self.position()
         if self._sink is not None:
             self._sink.stop()
-        self._device = None
+        self._releaseDevice()
         self._playing = False
         self.playbackStateChanged.emit(False)
 
@@ -388,7 +364,7 @@ class AudioEngine(QObject):
             return
         if self._sink is not None:
             self._sink.stop()
-        self._device = None
+        self._releaseDevice()
         self._playing = False
         self._base_ms = 0
 
@@ -401,7 +377,7 @@ class AudioEngine(QObject):
         was_playing = self._playing
         if self._sink is not None:
             self._sink.stop()
-        self._device = None
+        self._releaseDevice()
         self._base_ms = int(ms)
         if was_playing:
             self.play()
