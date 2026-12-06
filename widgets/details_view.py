@@ -28,6 +28,7 @@ from objects.note import CurveType, FlickType, LongNoteStepType, NoteFlag
 class DetailsViewWidget(QWidget):
     chartChanged = Signal()
     zoomChanged = Signal(float)
+    horizontalZoomChanged = Signal(float)
     snapChanged = Signal(int)
     laneDivisionChanged = Signal(int)
     attachSkyNoteRequested = Signal()
@@ -133,6 +134,17 @@ class DetailsViewWidget(QWidget):
         layout.addWidget(zoomLabel)
         layout.addWidget(self.zoomSpin)
 
+        # 横方向ズーム（レーン幅）
+        hZoomLabel = QLabel("ズーム (横方向)")
+        self.horizontalZoomSpin = QDoubleSpinBox()
+        self.horizontalZoomSpin.setRange(Const.ZOOM_MIN, Const.ZOOM_MAX)
+        self.horizontalZoomSpin.setDecimals(2)
+        self.horizontalZoomSpin.setSingleStep(0.1)
+        self.horizontalZoomSpin.setValue(1.0)
+        self.horizontalZoomSpin.valueChanged.connect(self.onHorizontalZoomChanged)
+        layout.addWidget(hZoomLabel)
+        layout.addWidget(self.horizontalZoomSpin)
+
         # スナップ
         snapLabel = QLabel("スナップ (小節内の区切り数)")
         self.snapCombo = QComboBox()
@@ -188,17 +200,25 @@ class DetailsViewWidget(QWidget):
     def onZoomChanged(self, value: float):
         self.zoomChanged.emit(value)
 
+    def onHorizontalZoomChanged(self, value: float):
+        self.horizontalZoomChanged.emit(value)
+
     def onSnapComboActivated(self, index: int):
         self.snapChanged.emit(self.snapCombo.itemData(index))
 
     def onLaneDivisionActivated(self, index: int):
         self.laneDivisionChanged.emit(self.laneDivisionCombo.itemData(index))
 
-    def updateViewSettings(self, zoom: float, snap: int, laneDivision: int):
+    def updateViewSettings(
+        self, zoom: float, hzoom: float, snap: int, laneDivision: int
+    ):
         """ホイール等での変更を入力欄/コンボへ反映（再帰防止）"""
         self.zoomSpin.blockSignals(True)
         self.zoomSpin.setValue(zoom)
         self.zoomSpin.blockSignals(False)
+        self.horizontalZoomSpin.blockSignals(True)
+        self.horizontalZoomSpin.setValue(hzoom)
+        self.horizontalZoomSpin.blockSignals(False)
         for combo, value in (
             (self.snapCombo, snap),
             (self.laneDivisionCombo, laneDivision),

@@ -86,6 +86,7 @@ class TimelineTab(QWidget):
         # 詳細 → このタブのキャンバス
         self.detailsView.chartChanged.connect(self._onChartChanged)
         self.detailsView.zoomChanged.connect(self.canvas.setZoomFactor)
+        self.detailsView.horizontalZoomChanged.connect(self.canvas.setHorizontalZoom)
         self.detailsView.snapChanged.connect(self.canvas.setSnapValue)
         self.detailsView.laneDivisionChanged.connect(self.canvas.setLaneDivision)
         self.detailsView.attachSkyNoteRequested.connect(
