@@ -306,6 +306,7 @@ class ChartViewWidget(QWidget):
         )
 
         oldHeight = self.height()
+        oldScrollValue = self.scrollArea.verticalScrollBar().value()
 
         # 横方向: レーン域（拡張分含む）+ 左右余白がビューポートに収まらなければ
         # ウィジェットを広げて横スクロールさせる。収まる場合は従来通り。
@@ -326,6 +327,10 @@ class ChartViewWidget(QWidget):
         # 高さが変わった場合、シークバーの表示位置を維持するためスクロールを補正
         if oldHeight != height:
             self.compensateSeekScroll(oldHeight, height)
+        else:
+            # 幅だけが変わった場合（横ズーム）は縦スクロール位置を維持する。
+            # resize によって先頭へ戻ってしまうのを防ぐ。
+            self.scrollArea.verticalScrollBar().setValue(oldScrollValue)
 
     def compensateSeekScroll(self, oldHeight: int, newHeight: int):
         """ウィジェット高さ変更時にシークバーのビューポート内位置を維持する"""
