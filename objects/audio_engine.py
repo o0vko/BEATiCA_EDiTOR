@@ -90,7 +90,13 @@ class AudioEngine(QObject):
         self._volume = 1.0
         self._low_latency = False
         self._speed = 1.0  # 再生速度（タイムライン速度）。1.0で等速
-        self._audio_device = QMediaDevices.defaultAudioOutput()
+        # 起動直後（QApplication 初期化直後）に音声デバイスを取得すると
+        # プラットフォームによっては失敗・クラッシュすることがあるため、
+        # 取得に失敗しても起動を継続できるようにする。
+        try:
+            self._audio_device = QMediaDevices.defaultAudioOutput()
+        except BaseException:  # noqa: BLE001
+            self._audio_device = QAudioDevice()
 
     # --- デバイス / 音量 / 低遅延 ---
     def audioDevice(self) -> QAudioDevice:

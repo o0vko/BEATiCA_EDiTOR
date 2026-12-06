@@ -1111,6 +1111,25 @@ if __name__ == "__main__":
     palette.setColor(QPalette.ColorRole.HighlightedText, QColor(35, 35, 35))
     app.setPalette(palette)
 
-    window = MainWindow()
+    try:
+        window = MainWindow()
+    except BaseException:
+        import traceback as _tb
+
+        detail = "".join(_tb.format_exception(*sys.exc_info()))
+        diagnostics.log("\n[startup failed]\n" + detail)
+        try:
+            from PySide6.QtWidgets import QMessageBox
+
+            box = QMessageBox()
+            box.setIcon(QMessageBox.Icon.Critical)
+            box.setWindowTitle("BEATiCA EDiTOR 起動エラー")
+            box.setText("起動時にエラーが発生しました。")
+            box.setDetailedText(detail)
+            box.exec()
+        except (OSError, RuntimeError):
+            pass
+        raise
+
     window.show()
     sys.exit(app.exec())

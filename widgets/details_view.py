@@ -94,9 +94,14 @@ class DetailsViewWidget(QWidget):
             if area.property("beaticaTouchScroll"):
                 continue
             area.setProperty("beaticaTouchScroll", True)
-            QScroller.grabGesture(
-                area.viewport(), QScroller.ScrollerGestureType.TouchGesture
-            )
+            try:
+                QScroller.grabGesture(
+                    area.viewport(), QScroller.ScrollerGestureType.TouchGesture
+                )
+            except (OSError, RuntimeError):
+                # プラットフォームによっては QScroller が使えない/失敗する。
+                # その場合は通常のタッチスクロールにフォールバックする。
+                pass
 
     @staticmethod
     def _scrollable(layout) -> QScrollArea:
