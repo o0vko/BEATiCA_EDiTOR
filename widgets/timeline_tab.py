@@ -33,12 +33,14 @@ class TimelineTab(QWidget):
         editing: EditingChart,
         player: AudioEngine,
         uiType: str,
+        mobileDetailsMode: str = "tab",
         parent=None,
     ):
         super().__init__(parent)
         self.editing: EditingChart = editing
         self.player: AudioEngine = player
         self.uiType = uiType
+        self.mobileDetailsMode = mobileDetailsMode
         self._active = False
         self._innerTimelineIndex = 0
         self._innerFrontIndex = 0
@@ -69,12 +71,14 @@ class TimelineTab(QWidget):
         layout.setContentsMargins(0, 0, 0, 0)
 
         self.innerTabs: QTabWidget | None = None
-        if uiType == "mobile":
+        if uiType == "mobile" and mobileDetailsMode == "tab":
             self._buildInnerTabs(layout)
-            # 詳細タブ内のスクロール領域をスワイプで動かせるようにする
-            self.detailsView.enableTouchScrolling()
         else:
+            # PC、およびスマホでスプリッタ表示を選んだ場合
             self._buildSplitters(layout)
+        if uiType == "mobile":
+            # 詳細内のスクロール領域をスワイプで動かせるようにする
+            self.detailsView.enableTouchScrolling()
 
         # 詳細 → このタブのキャンバス
         self.detailsView.chartChanged.connect(self._onChartChanged)

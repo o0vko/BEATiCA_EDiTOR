@@ -194,7 +194,7 @@ class MainWindow(QMainWindow):
         viewMenu = QMenu("表示", self)
         menubar.addMenu(viewMenu)
         self._viewMenuActions: dict[object, QAction] = {}
-        if self.uiType == "mobile":
+        if self._useInnerTabs:
             # モバイル: 内側タブの切替（正面図はメニューに含めない）
             viewActionGroup = QActionGroup(self)
             viewActionGroup.setExclusive(True)
@@ -798,6 +798,12 @@ class MainWindow(QMainWindow):
 
     def setupWidget(self):
         self.uiType = self._resolveUiType()
+        self.mobileDetailsMode = str(
+            QSettings("BEATiCA", "EDiTOR").value("ui/mobileDetails", "tab")
+        )
+        # スマホで詳細をタブ表示するときだけ内側タブを使う。
+        # "splitter" や PC ではスプリッタ表示にする。
+        self._useInnerTabs = self.uiType == "mobile" and self.mobileDetailsMode == "tab"
 
         # タイムラインタブ: 各タブがタイムライン/正面図/詳細の内側タブを持つ
         self.timelineTabs: list[TimelineTab] = []
@@ -815,7 +821,9 @@ class MainWindow(QMainWindow):
         self._onTimelineTabChanged(0)
 
     def _createTimelineTab(self) -> TimelineTab:
-        tab = TimelineTab(self.editing, self.player, self.uiType)
+        tab = TimelineTab(
+            self.editing, self.player, self.uiType, self.mobileDetailsMode
+        )
         tab.chartChanged.connect(lambda t=tab: self._onTimelineChartChanged(t))
         # グローバルなツールバー/オーバーレイ状態はアクティブタブに追従
         tab.canvas.noteSelectionChanged.connect(self._updateEditActionsSafe)
@@ -833,7 +841,7 @@ class MainWindow(QMainWindow):
         """新しいタイムラインタブ（タイムライン/正面図/詳細）を追加する。"""
         previous = getattr(self, "_activeTimelineTab", None)
         tab = self._createTimelineTab()
-        if previous is not None and self.uiType != "mobile":
+        if previous is not None and not self._useInnerTabs:
             # PC はスプリッタ表示のオンオフを現在のタブに合わせる
             for kind in ("timeline", "front", "details"):
                 tab.setViewVisible(kind, previous.isViewVisible(kind))
@@ -929,7 +937,7 @@ class MainWindow(QMainWindow):
         tab = getattr(self, "_activeTimelineTab", None)
         if not actions or tab is None:
             return
-        if self.uiType == "mobile":
+        if self._useInnerTabs:
             if tab.innerTabs is None:
                 return
             action = actions.get(tab.innerTabs.currentIndex())

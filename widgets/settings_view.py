@@ -102,6 +102,18 @@ class SettingsDialog(QDialog):
             self.uiTypeCombo.setCurrentIndex(uiTypeIndex)
         form.addRow(QLabel("UIタイプ (次回起動から)"), self.uiTypeCombo)
 
+        # スマホUIでの詳細の表示方法（タブ/スプリッタ）。次回起動から反映。
+        self.mobileDetailsCombo = QComboBox()
+        self.mobileDetailsCombo.addItem("タブ (タイムライン/正面図/詳細)", "tab")
+        self.mobileDetailsCombo.addItem("スプリッタ (上下+左右分割)", "splitter")
+        currentMobileDetails = str(
+            QSettings(SETTINGS_ORG, SETTINGS_APP).value("ui/mobileDetails", "tab")
+        )
+        mobileDetailsIndex = self.mobileDetailsCombo.findData(currentMobileDetails)
+        if mobileDetailsIndex >= 0:
+            self.mobileDetailsCombo.setCurrentIndex(mobileDetailsIndex)
+        form.addRow(QLabel("スマホUIの詳細 (次回起動から)"), self.mobileDetailsCombo)
+
         # ツールバーの位置（上/下）。即時反映。既定は上。
         self.toolbarPosCombo = QComboBox()
         self.toolbarPosCombo.addItem("上 (デフォルト)", "top")
@@ -181,6 +193,9 @@ class SettingsDialog(QDialog):
             )
         settings.setValue("audio/bufferMs", float(self.bufferCombo.currentData()))
         settings.setValue("ui/type", str(self.uiTypeCombo.currentData()))
+        settings.setValue(
+            "ui/mobileDetails", str(self.mobileDetailsCombo.currentData())
+        )
 
     def accept(self):
         self.apply()
