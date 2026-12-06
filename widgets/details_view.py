@@ -10,6 +10,7 @@ from PySide6.QtWidgets import (
     QListWidget,
     QPushButton,
     QScrollArea,
+    QScroller,
     QSizePolicy,
     QSpinBox,
     QTabWidget,
@@ -86,6 +87,16 @@ class DetailsViewWidget(QWidget):
 
         self.refreshLayerList()
         self.refreshChartInfo()
+
+    def enableTouchScrolling(self):
+        """モバイル: 各タブのスクロール領域をスワイプでスクロール可能にする。"""
+        for area in self.findChildren(QScrollArea):
+            if area.property("beaticaTouchScroll"):
+                continue
+            area.setProperty("beaticaTouchScroll", True)
+            QScroller.grabGesture(
+                area.viewport(), QScroller.ScrollerGestureType.TouchGesture
+            )
 
     @staticmethod
     def _scrollable(layout) -> QScrollArea:

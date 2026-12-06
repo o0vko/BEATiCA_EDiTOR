@@ -49,6 +49,8 @@ class TimelineTab(QWidget):
         self.canvas = ChartViewWidget(editing, self.scrollArea, player)
         # モバイルは離しても確定せず、フローティングのボタンで確定/キャンセル
         self.canvas.confirmPasteOnRelease = uiType != "mobile"
+        # モバイル: タイムラインの空白ドラッグでスクロールできるようにする
+        self.canvas.touchScrollEnabled = uiType == "mobile"
         self.scrollArea.setWidget(self.canvas)
         self.scrollArea.setWidgetResizable(False)
 
@@ -69,6 +71,8 @@ class TimelineTab(QWidget):
         self.innerTabs: QTabWidget | None = None
         if uiType == "mobile":
             self._buildInnerTabs(layout)
+            # 詳細タブ内のスクロール領域をスワイプで動かせるようにする
+            self.detailsView.enableTouchScrolling()
         else:
             self._buildSplitters(layout)
 

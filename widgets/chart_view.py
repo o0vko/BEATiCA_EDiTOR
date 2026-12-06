@@ -1,6 +1,7 @@
 import itertools
 import math
 from array import array
+from collections.abc import Callable
 
 from PySide6 import QtMultimedia
 from PySide6.QtCore import (
@@ -131,6 +132,24 @@ class ChartViewWidget(QWidget):
         self.longPressTimer.setInterval(500)
         self.longPressTimer.timeout.connect(self.onLongPress)
         self.longPressPos: QPoint | None = None
+
+        # モバイル用: 空白部分の1本指ドラッグでタイムラインをスクロールする。
+        # オブジェクト上からのドラッグや選択中は編集操作を優先する。
+        self.touchScrollEnabled = False
+        self._touchScrollThreshold = 12
+        self._touchScrollPressGlobal: QPoint | None = None
+        self._touchScrollStartV = 0
+        self._touchScrollStartH = 0
+        self._touchScrollActive = False
+        self._touchScrollPending: Callable[[QPoint], None] | None = None
+        self._touchScrollLastGlobal = QPoint()
+        self._touchScrollLastTime = 0
+        self._touchScrollVelX = 0.0
+        self._touchScrollVelY = 0.0
+        self._touchScrollClock = QElapsedTimer()
+        self._touchScrollFlingTimer = QTimer(self)
+        self._touchScrollFlingTimer.setInterval(16)
+        self._touchScrollFlingTimer.timeout.connect(self._touchScrollFlingStep)
 
         # ドラッグ選択時の自動パンニング（端に寄せるとスクロール）
         self.autoPanTimer = QTimer(self)
@@ -482,6 +501,10 @@ class ChartViewWidget(QWidget):
         # ピンチズーム
         if isinstance(event, QGestureEvent):
             pinch = event.gesture(Qt.GestureType.PinchGesture)
+            if pinch is not None:
+                # ピンチ中は1本指スクロールの候補・慣性を止める
+                self._resetTouchScroll()
+                self._touchScrollFlingTimer.stop()
             if pinch is not None and pinch.state() == Qt.GestureState.GestureUpdated:
                 scale = pinch.scaleFactor()
                 if scale and scale != 1.0:
@@ -494,6 +517,8 @@ class ChartViewWidget(QWidget):
     def onLongPress(self):
         # 貼り付けモード中の長押しは何もしない（誤キャンセル防止）。
         # キャンセルはモバイルのボタン / PCのEsc・右クリックで行う。
+        # 長押しメニュー表示中に指を離してもタップ操作を実行しない
+        self._resetTouchScroll()
         if self.longPressPos is not None and self.pasteData is None:
             self.showContextMenu(self.longPressPos, self.mapToGlobal(self.longPressPos))
         self.longPressPos = None
@@ -1178,26 +1203,46 @@ class ChartViewWidget(QWidget):
 
         # ノーツが無い → モード別の処理
         if self.editing.editMode == EditMode.SELECT:
+            # モバイル: 何も選択していないときは空白ドラッグでスクロール。
+            # 選択中は従来通りラバーバンド選択を優先する。
+            if self.touchScrollEnabled and not self.editing.selectedNotes:
+                self._beginTouchScroll(event, noSnap)
+                return
             # 空白クリック: 選択解除＋ドラッグ選択の開始（クリックならシーク）
             self.editing.selectedNotes.clear()
             self.noteSelectionChanged.emit()
             self.rubberStart = event.pos()
             self.rubberRect = None
             self.update()
-        elif self.editing.editMode == EditMode.TAP_NOTE:
-            self.placeNoteWithResize(event, NoteFlag.none, FlickType.none, noSnap)
-        elif self.editing.editMode == EditMode.TRACE_NOTE:
-            self.placeNoteWithResize(event, NoteFlag.trace, FlickType.none, noSnap)
-        elif self.editing.editMode == EditMode.FLICK_NOTE:
-            self.placeNoteWithResize(event, NoteFlag.none, FlickType.up, noSnap)
-        elif self.editing.editMode == EditMode.SKY_NOTE:
-            self.placeSkyNote(event, noSnap)
-        elif self.editing.editMode == EditMode.EVENT:
-            lane = math.floor(self.getLaneFromXPoint(event.x()))
+        elif self.touchScrollEnabled:
+            # モバイル: 空白ドラッグはスクロール、動かさず離したら配置/シーク
+            self._beginTouchScroll(event, noSnap)
+        else:
+            self._handleEmptyPress(event.pos(), noSnap)
+
+    def _handleEmptyPress(self, pos: QPoint, noSnap: bool = False):
+        """ノーツの無い位置のタップ操作（モード別）"""
+        mode = self.editing.editMode
+
+        if mode == EditMode.SELECT:
+            # 空白タップ: 選択解除＋シーク
+            self.editing.selectedNotes.clear()
+            self.noteSelectionChanged.emit()
+            self.seekTo(self.getTimeFromYPoint(pos.y()))
+            self.update()
+        elif mode == EditMode.TAP_NOTE:
+            self.placeNoteWithResize(pos, NoteFlag.none, FlickType.none, noSnap)
+        elif mode == EditMode.TRACE_NOTE:
+            self.placeNoteWithResize(pos, NoteFlag.trace, FlickType.none, noSnap)
+        elif mode == EditMode.FLICK_NOTE:
+            self.placeNoteWithResize(pos, NoteFlag.none, FlickType.up, noSnap)
+        elif mode == EditMode.SKY_NOTE:
+            self.placeSkyNote(pos, noSnap)
+        elif mode == EditMode.EVENT:
+            lane = math.floor(self.getLaneFromXPoint(pos.x()))
 
             if self._minLane() <= lane <= self._maxLane():
-                beat = self.getBeatFromYPoint(event.y())
-                beat = self.snapBeat(beat)
+                beat = self.snapBeat(self.getBeatFromYPoint(pos.y()))
 
                 # 既に同じ位置にイベントがあるか確認
                 existing = next(
@@ -1210,12 +1255,12 @@ class ChartViewWidget(QWidget):
                     self.placeEvent(beat)
 
                 self.update()
-        elif self.editing.editMode == EditMode.LONG_NOTE:
+        elif mode == EditMode.LONG_NOTE:
             noteWidth = 4.0
-            lane = self.laneFromPos(event, noteWidth, noSnap)
+            lane = self.laneFromPos(pos, noteWidth, noSnap)
 
             if self._minLane() <= lane <= self._maxLane():
-                beat = self.getBeatFromYPoint(event.y())
+                beat = self.getBeatFromYPoint(pos.y())
                 beat = beat if noSnap else self.snapBeat(beat)
 
                 if not hasattr(self, "_longNoteStartBeat"):
@@ -1236,10 +1281,45 @@ class ChartViewWidget(QWidget):
                     delattr(self, "_longNoteStartLane")
 
                 self.update()
-        elif self.editing.editMode == EditMode.LONG_NOTE_CONNECTOR:
+        elif mode == EditMode.LONG_NOTE_CONNECTOR:
             # ロングノーツの台形クリックで支点（コネクター）を追加
-            self.addLongNoteConnector(event.pos(), noSnap)
+            self.addLongNoteConnector(pos, noSnap)
             self.update()
+
+    def _beginTouchScroll(self, event: QMouseEvent, noSnap: bool):
+        """モバイル: 空白押下を保留し、ドラッグでスクロール／タップで操作する。"""
+        self._touchScrollFlingTimer.stop()
+        self._touchScrollPressGlobal = event.globalPosition().toPoint()
+        self._touchScrollStartV = self.scrollArea.verticalScrollBar().value()
+        self._touchScrollStartH = self.scrollArea.horizontalScrollBar().value()
+        self._touchScrollActive = False
+        self._touchScrollLastGlobal = self._touchScrollPressGlobal
+        self._touchScrollLastTime = 0
+        self._touchScrollVelX = 0.0
+        self._touchScrollVelY = 0.0
+        self._touchScrollClock.start()
+        # 動かさず離した場合だけ、通常のタップ操作を実行する
+        self._touchScrollPending = lambda pos: self._handleEmptyPress(pos, noSnap)
+
+    def _resetTouchScroll(self):
+        self._touchScrollPressGlobal = None
+        self._touchScrollPending = None
+        self._touchScrollActive = False
+
+    def _touchScrollFlingStep(self):
+        """指を離した後の慣性スクロール。"""
+        self._touchScrollVelX *= 0.92
+        self._touchScrollVelY *= 0.92
+        if abs(self._touchScrollVelX) < 0.02 and abs(self._touchScrollVelY) < 0.02:
+            self._touchScrollFlingTimer.stop()
+            return
+
+        if abs(self._touchScrollVelY) >= 0.02:
+            bar = self.scrollArea.verticalScrollBar()
+            bar.setValue(bar.value() - round(self._touchScrollVelY * 16))
+        if abs(self._touchScrollVelX) >= 0.02:
+            bar = self.scrollArea.horizontalScrollBar()
+            bar.setValue(bar.value() - round(self._touchScrollVelX * 16))
 
     def laneFromPos(
         self, pos: QPoint | QMouseEvent, noteWidth: float = 4.0, noSnap: bool = False
@@ -1252,16 +1332,18 @@ class ChartViewWidget(QWidget):
 
     def placeNoteWithResize(
         self,
-        event: QMouseEvent,
+        pos: QPoint | QMouseEvent,
         flag: NoteFlag,
         flick: FlickType,
         noSnap: bool = False,
     ):
         """ノーツを配置し、そのままドラッグで幅を変更できるよう右エッジを掴む"""
+        if isinstance(pos, QMouseEvent):
+            pos = pos.pos()
         noteWidth = 4.0
-        lane = self.laneFromPos(event, noteWidth, noSnap)
+        lane = self.laneFromPos(pos, noteWidth, noSnap)
 
-        beat = self.getBeatFromYPoint(event.y())
+        beat = self.getBeatFromYPoint(pos.y())
         beat = beat if noSnap else self.snapBeat(beat)
 
         newId = self.editing.nextNoteId
@@ -1284,15 +1366,17 @@ class ChartViewWidget(QWidget):
         self.editing.nextNoteId += 1
 
         # 右エッジを掴んだ状態にして、ドラッグで幅変更可能にする
-        self.startResize(newId, "right", QRect(), event.pos())
+        self.startResize(newId, "right", QRect(), pos)
         self.update()
 
-    def placeSkyNote(self, event: QMouseEvent, noSnap: bool = False):
+    def placeSkyNote(self, pos: QPoint | QMouseEvent, noSnap: bool = False):
         """スカイノーツを配置（ノーツと同一idのSkyNoteも作成）"""
+        if isinstance(pos, QMouseEvent):
+            pos = pos.pos()
         noteWidth = 4.0
-        lane = self.laneFromPos(event, noteWidth, noSnap)
+        lane = self.laneFromPos(pos, noteWidth, noSnap)
 
-        beat = self.getBeatFromYPoint(event.y())
+        beat = self.getBeatFromYPoint(pos.y())
         beat = beat if noSnap else self.snapBeat(beat)
 
         newId = self.editing.nextNoteId
@@ -1623,6 +1707,40 @@ class ChartViewWidget(QWidget):
             self.longPressTimer.stop()
             self.longPressPos = None
 
+        # モバイル: 空白ドラッグのスクロール
+        if self._touchScrollPressGlobal is not None:
+            globalPos = event.globalPosition().toPoint()
+            if not self._touchScrollActive:
+                delta = globalPos - self._touchScrollPressGlobal
+                if (
+                    abs(delta.x()) < self._touchScrollThreshold
+                    and abs(delta.y()) < self._touchScrollThreshold
+                ):
+                    return
+                # しきい値を超えたらタップ操作をキャンセルしてスクロール開始
+                self._touchScrollActive = True
+                self._touchScrollPending = None
+                self.longPressTimer.stop()
+                self.longPressPos = None
+                self.clearHoverPreview()
+
+            now = self._touchScrollClock.elapsed()
+            dt = now - self._touchScrollLastTime
+            if dt >= 8:
+                dx = globalPos.x() - self._touchScrollLastGlobal.x()
+                dy = globalPos.y() - self._touchScrollLastGlobal.y()
+                self._touchScrollVelX = 0.6 * self._touchScrollVelX + 0.4 * dx / dt
+                self._touchScrollVelY = 0.6 * self._touchScrollVelY + 0.4 * dy / dt
+                self._touchScrollLastGlobal = globalPos
+                self._touchScrollLastTime = now
+
+            delta = globalPos - self._touchScrollPressGlobal
+            vbar = self.scrollArea.verticalScrollBar()
+            hbar = self.scrollArea.horizontalScrollBar()
+            vbar.setValue(self._touchScrollStartV - delta.y())
+            hbar.setValue(self._touchScrollStartH - delta.x())
+            return
+
         # knotのドラッグ（beat=縦, lane=横）
         if self.draggingKnotIndex is not None:
             note, skyNote = self.editing.selectedSkyNote()
@@ -1923,6 +2041,27 @@ class ChartViewWidget(QWidget):
                     )
                     if self.confirmPasteOnRelease:
                         self.confirmPaste()
+                return
+            # モバイル: 空白ドラッグのスクロール確定／タップ操作
+            if self._touchScrollPressGlobal is not None:
+                pending = self._touchScrollPending
+                wasScrolling = self._touchScrollActive
+                self._resetTouchScroll()
+                if wasScrolling:
+                    # 指を止めてから離した場合は慣性を付けない
+                    idle = self._touchScrollClock.elapsed() - self._touchScrollLastTime
+                    if (
+                        idle < 100
+                        and max(abs(self._touchScrollVelX), abs(self._touchScrollVelY))
+                        > 0.05
+                    ):
+                        self._touchScrollFlingTimer.start()
+                elif pending is not None:
+                    pending(event.pos())
+                    # タップ配置で開始したリサイズ状態は解除しておく
+                    if self.resizingNoteId is not None:
+                        self.cancelResize()
+                self.update()
                 return
             if self.rubberStart is not None:
                 # ドラッグ選択の確定（動いていなければシーク）
@@ -2683,8 +2822,8 @@ class ChartViewWidget(QWidget):
                 first = math.ceil((segmentStart - change.beat) / subStep)
                 last = math.floor((segmentEnd - change.beat) / subStep)
 
-                leftX = round(self.getXPointFromLane(0))
-                rightX = round(self.getXPointFromLane(16))
+                leftX = round(self.getXPointFromLane(self._minLane()))
+                rightX = round(self.getXPointFromLane(self._maxLane() + 1))
 
                 for n in range(first, last + 1):
                     beat = change.beat + n * subStep
@@ -3245,6 +3384,8 @@ class ChartViewWidget(QWidget):
     def drawEvents(self, painter: QPainter):
         self.eventRects.clear()
         visibleRect = self.visibleRegion().boundingRect()
+        # イベントは拡張レーンを含めた右端の外側に表示する
+        eventLane = Const.LANE_COUNT + self._laneExtension()
 
         if not visibleRect.isEmpty():
             # visibleBeatStart = self.getBeatFromYPoint(visibleRect.bottom())
@@ -3267,9 +3408,9 @@ class ChartViewWidget(QWidget):
                 )
 
                 painter.drawLine(
-                    round(self.getXPointFromLane(16)),
+                    round(self.getXPointFromLane(eventLane)),
                     y,
-                    round(self.getXPointFromLane(18)),
+                    round(self.getXPointFromLane(eventLane + 2)),
                     y,
                 )
 
@@ -3281,7 +3422,7 @@ class ChartViewWidget(QWidget):
                 rectHeight = metrics.height() + padding * 2
 
                 rect = QRect(
-                    round(self.getXPointFromLane(18)),
+                    round(self.getXPointFromLane(eventLane + 2)),
                     round(y - rectHeight / 2),
                     rectWidth,
                     rectHeight,
@@ -3376,12 +3517,13 @@ class ChartViewWidget(QWidget):
 
         elif mode == EditMode.EVENT:
             # イベントプレビュー（点線）
+            eventLane = Const.LANE_COUNT + self._laneExtension()
             y = round(self.getYPointFromBeat(self.hoverBeat))
             painter.setPen(QPen(QColor("#ff0"), 1, Qt.PenStyle.DashLine))
             painter.drawLine(
-                round(self.getXPointFromLane(16)),
+                round(self.getXPointFromLane(eventLane)),
                 y,
-                round(self.getXPointFromLane(18)),
+                round(self.getXPointFromLane(eventLane + 2)),
                 y,
             )
             # テキスト
@@ -3400,7 +3542,7 @@ class ChartViewWidget(QWidget):
             rectWidth = metrics.horizontalAdvance(text) + padding * 2
             rectHeight = metrics.height() + padding * 2
             rect = QRect(
-                round(self.getXPointFromLane(18)),
+                round(self.getXPointFromLane(eventLane + 2)),
                 round(y - rectHeight / 2),
                 rectWidth,
                 rectHeight,
