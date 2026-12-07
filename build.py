@@ -1,6 +1,8 @@
 import configparser
+import json
 import os
 import platform
+import plistlib
 import re
 import subprocess
 import zipfile
@@ -41,6 +43,7 @@ def verify_android_apk(apk: Path) -> None:
         }
         resources = archive.read("resources.arsc")
 
+    # load_local_libs entries use the full "lib<name>_<abi>.so" form.
     referenced = {
         match.decode("ascii")
         for match in re.findall(rb"lib[A-Za-z0-9_.+-]+\.so", resources)
@@ -50,10 +53,26 @@ def verify_android_apk(apk: Path) -> None:
         for lib in referenced
         if any(lib.endswith(f"_{abi}.so") for abi in abis) and lib not in native_libs
     )
+
+    # qt_libs entries use "<abi>;Qt6<Module>_<abi>" (no lib prefix or .so).
+    # QtLoader eagerly loads them before Python starts, so a missing Qt6
+    # module must fail the build instead of crashing on the device.
+    abi_suffixes = tuple(f"_{abi}" for abi in abis)
+    qt_modules = {
+        match.decode("ascii")
+        for match in re.findall(rb"Qt6[A-Za-z0-9_.+-]+", resources)
+    }
+    missing_qt = sorted(
+        f"lib{module}.so"
+        for module in qt_modules
+        if module.endswith(abi_suffixes) and f"lib{module}.so" not in native_libs
+    )
+
+    missing.extend(missing_qt)
     if missing:
         raise RuntimeError(
             f"{apk.name}: QtLoader references libraries that are not packaged: "
-            + ", ".join(missing)
+            + ", ".join(sorted(set(missing)))
         )
 
 
@@ -62,6 +81,151 @@ ICONS = {
     "Darwin": "res/icon.icns",
     "Linux": "res/icon.png",
 }
+
+# AppIcon.appiconset slots needed by Xcode.  pyside6-ios-deploy sets
+# ASSETCATALOG_COMPILER_APPICON_NAME but never creates an asset catalog, so
+# without this the IPA has no icon at all.  (filename, point size, scale, idiom)
+IOS_APPICON_SLOTS = (
+    ("AppIcon-20.png", 20, 1, "ipad"),
+    ("AppIcon-20@2x.png", 20, 2, "iphone"),
+    ("AppIcon-20@2x-ipad.png", 20, 2, "ipad"),
+    ("AppIcon-20@3x.png", 20, 3, "iphone"),
+    ("AppIcon-29.png", 29, 1, "ipad"),
+    ("AppIcon-29@2x.png", 29, 2, "iphone"),
+    ("AppIcon-29@2x-ipad.png", 29, 2, "ipad"),
+    ("AppIcon-29@3x.png", 29, 3, "iphone"),
+    ("AppIcon-40.png", 40, 1, "ipad"),
+    ("AppIcon-40@2x.png", 40, 2, "iphone"),
+    ("AppIcon-40@2x-ipad.png", 40, 2, "ipad"),
+    ("AppIcon-40@3x.png", 40, 3, "iphone"),
+    ("AppIcon-60@2x.png", 60, 2, "iphone"),
+    ("AppIcon-60@3x.png", 60, 3, "iphone"),
+    ("AppIcon-76.png", 76, 1, "ipad"),
+    ("AppIcon-76@2x.png", 76, 2, "ipad"),
+    ("AppIcon-83.5@2x.png", 83.5, 2, "ipad"),
+    ("AppIcon-1024.png", 1024, 1, "ios-marketing"),
+)
+
+# Fixed 24-digit uppercase hex IDs for the injected Assets.xcassets entries.
+IOS_ASSET_REF_ID = "BEA7C0DE0000000000000001"
+IOS_ASSET_BUILD_ID = "BEA7C0DE0000000000000002"
+
+
+def _write_ios_icon(source: Path, destination: Path, pixels: int) -> None:
+    """Resize the source PNG with Qt, which is already a build dependency."""
+    from PySide6.QtCore import Qt
+    from PySide6.QtGui import QImage
+
+    image = QImage(str(source))
+    if image.isNull():
+        raise RuntimeError(f"[IOS] failed to read app icon: {source}")
+    scaled = image.scaled(
+        pixels,
+        pixels,
+        Qt.AspectRatioMode.IgnoreAspectRatio,
+        Qt.TransformationMode.SmoothTransformation,
+    )
+    if not scaled.save(str(destination), "PNG"):
+        raise RuntimeError(f"[IOS] failed to write app icon: {destination}")
+
+
+def _create_ios_appicon_catalog(project_dir: Path, source_icon: Path) -> None:
+    catalog = project_dir / "Assets.xcassets"
+    appicon = catalog / "AppIcon.appiconset"
+    appicon.mkdir(parents=True, exist_ok=True)
+    (catalog / "Contents.json").write_text(
+        '{\n  "info" : {\n    "author" : "xcode",\n    "version" : 1\n  }\n}\n',
+        encoding="utf-8",
+    )
+    entries = []
+    for filename, point_size, scale, idiom in IOS_APPICON_SLOTS:
+        _write_ios_icon(source_icon, appicon / filename, int(point_size * scale))
+        entries.append(
+            {
+                "filename": filename,
+                "idiom": idiom,
+                "scale": f"{scale}x",
+                "size": f"{point_size:g}x{point_size:g}",
+            }
+        )
+    contents = {"images": entries, "info": {"author": "xcode", "version": 1}}
+    (appicon / "Contents.json").write_text(
+        json.dumps(contents, ensure_ascii=False, indent=2) + "\n", encoding="utf-8"
+    )
+
+
+def _add_ios_appicon_to_project(project: Path) -> None:
+    """Reference Assets.xcassets from the generated Xcode project.
+
+    The deploy tool's Resources build phase is empty, so the catalog is not
+    compiled into Assets.car unless it is added to the pbxproj here.
+    """
+    pbxproj = project / "project.pbxproj"
+    text = pbxproj.read_text(encoding="utf-8")
+    if "Assets.xcassets" in text:
+        return
+
+    build_section = "/* Begin PBXBuildFile section */\n"
+    ref_section = "/* Begin PBXFileReference section */\n"
+    if build_section not in text or ref_section not in text:
+        raise RuntimeError("[IOS] Xcodeプロジェクトの形式が想定と異なります")
+
+    text = text.replace(
+        build_section,
+        build_section
+        + f"\t\t{IOS_ASSET_BUILD_ID} /* Assets.xcassets in Resources */ = "
+        f"{{isa = PBXBuildFile; fileRef = {IOS_ASSET_REF_ID} "
+        "/* Assets.xcassets */; };\n",
+        1,
+    )
+    text = text.replace(
+        ref_section,
+        ref_section + f"\t\t{IOS_ASSET_REF_ID} /* Assets.xcassets */ = "
+        "{isa = PBXFileReference; lastKnownFileType = folder.assetcatalog; "
+        'path = Assets.xcassets; sourceTree = "<group>"; };\n',
+        1,
+    )
+
+    main_group = re.search(r"mainGroup = ([0-9A-F]{24});", text)
+    if not main_group:
+        raise RuntimeError("[IOS] XcodeプロジェクトのmainGroupが見つかりません")
+    group_id = main_group.group(1)
+    group_re = re.compile(
+        re.escape(f"\t\t{group_id} = {{\n\t\t\tisa = PBXGroup;\n\t\t\tchildren = (\n")
+    )
+    text, count = group_re.subn(
+        lambda match: (
+            match.group(0) + f"\t\t\t\t{IOS_ASSET_REF_ID} /* Assets.xcassets */,\n"
+        ),
+        text,
+        count=1,
+    )
+    if count != 1:
+        raise RuntimeError("[IOS] Xcodeプロジェクトのメイングループが見つかりません")
+
+    resources_re = re.compile(
+        r"(isa = PBXResourcesBuildPhase;\n"
+        r"\t\t\tbuildActionMask = 2147483647;\n"
+        r"\t\t\tfiles = \(\n)"
+        r"(\t\t\t\);)"
+    )
+    text, count = resources_re.subn(
+        rf"\g<1>\t\t\t\t{IOS_ASSET_BUILD_ID} "
+        "/* Assets.xcassets in Resources */,\n\\g<2>",
+        text,
+        count=1,
+    )
+    if count != 1:
+        raise RuntimeError(
+            "[IOS] XcodeプロジェクトのResourcesビルド phase が見つかりません"
+        )
+
+    pbxproj.write_text(text, encoding="utf-8")
+
+
+def _install_ios_app_icon(project: Path, source_icon: Path) -> None:
+    _create_ios_appicon_catalog(project.parent, source_icon)
+    _add_ios_appicon_to_project(project)
 
 
 def build_ios(config) -> None:
@@ -149,8 +313,15 @@ def build_ios(config) -> None:
     project = projects[0]
     print(f"[IOS] project: {project}")
 
+    # pyside6-ios-deploy はアイコンを一切生成しないため、アセットカタログ
+    # を作って Xcode プロジェクトの Resources に登録する。
+    _install_ios_app_icon(project, icon_path)
+
     # 横向き固定と表示名・Bundle ID を Info.plist に反映
-    plist = project.parent / app_name / "Info.plist"
+    # （pyside6-ios-deploy は Info.plist を xcodeproj と同じ階層に置く）
+    plist = project.parent / "Info.plist"
+    if not plist.is_file():
+        plist = project.parent / app_name / "Info.plist"
     if plist.is_file():
         buddy = "/usr/libexec/PlistBuddy"
         for key, value in (
@@ -184,12 +355,12 @@ def build_ios(config) -> None:
             )
 
         # 診断ログ (Documents/beatica.log) を Files アプリから取り出せるように
-        import plistlib
-
         with plist.open("rb") as f:
             info = plistlib.load(f)
         info["UIFileSharingEnabled"] = True
         info["LSSupportsOpeningDocumentsInPlace"] = True
+        # Assets.xcassets/AppIcon.appiconset をホーム画面アイコンとして使う
+        info["CFBundleIconName"] = "AppIcon"
         with plist.open("wb") as f:
             plistlib.dump(info, f)
 
@@ -229,6 +400,16 @@ def build_ios(config) -> None:
     if not app_bundles:
         raise RuntimeError("[IOS] .app が見つかりませんでした")
     app_bundle = app_bundles[0]
+
+    # アイコンが実際にアセットカタログからコンパイルされたか確認する。
+    # pyside6-ios-deploy は ASSETCATALOG_COMPILER_APPICON_NAME を設定するだけで
+    # Assets.xcassets を作らないため、ここが無いとホーム画面が既定アイコンになる。
+    if not (app_bundle / "Assets.car").is_file():
+        raise RuntimeError("[IOS] Assets.car が生成されていません（アイコン未設定）")
+    with (app_bundle / "Info.plist").open("rb") as f:
+        built_info = plistlib.load(f)
+    if built_info.get("CFBundleIconName") != "AppIcon":
+        raise RuntimeError("[IOS] Info.plist に CFBundleIconName がありません")
 
     # Payload/ で包んで IPA（zip）にする
     payload = build_dir / "Payload"

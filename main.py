@@ -144,10 +144,15 @@ class MainWindow(QMainWindow):
         fileMenu = QMenu("ファイル", self)
         menubar.addMenu(fileMenu)
 
-        saveProjectAction = QAction("プロジェクトを保存 (.beaproj)", self)
+        saveProjectAction = QAction("保存", self)
         saveProjectAction.setShortcut("Ctrl+S")
         saveProjectAction.triggered.connect(self.saveProject)
         fileMenu.addAction(saveProjectAction)
+
+        saveProjectAsAction = QAction("名前をつけて保存 (.beaproj)", self)
+        saveProjectAsAction.setShortcut("Ctrl+Shift+S")
+        saveProjectAsAction.triggered.connect(self.saveProjectAs)
+        fileMenu.addAction(saveProjectAsAction)
 
         loadProjectAction = QAction("プロジェクトを開く (.beaproj)", self)
         loadProjectAction.setShortcut("Ctrl+O")
@@ -288,7 +293,7 @@ class MainWindow(QMainWindow):
         if clicked is saveButton:
             # 保存ダイアログは非同期なので、選択後に改めて close() する
             self._closeAfterSave = True
-            self._startSaveProject()
+            self.saveProject()
             event.ignore()
             return
         event.accept()
@@ -398,7 +403,42 @@ class MainWindow(QMainWindow):
     def importAudio(self):
         self._startOpenAudio()
 
+    def _saveProjectTo(self, path: Path) -> bool:
+        """指定パスへ保存し、保存済み状態にする。失敗したら False を返す。"""
+        try:
+            saveProject(self.editing.chart, path, self.bgmPath)
+        except Exception as e:  # noqa: BLE001
+            diagnostics.log(
+                f"[saveProject failed] path={path}\n" + traceback.format_exc()
+            )
+            self._closeAfterSave = False
+            QMessageBox.warning(
+                self,
+                "保存に失敗しました",
+                f"プロジェクトを書き込めませんでした。\n\n{path}\n\n{e}",
+            )
+            return False
+        self.currentProjectPath = path
+        self.markSaved()
+        return True
+
+    def _closeAfterSaveIfNeeded(self):
+        if not self._closeAfterSave:
+            return
+        self._closeAfterSave = False
+        # closeEvent から直接 close() するとネストするため次ループで閉じる
+        QTimer.singleShot(0, self.close)
+
     def saveProject(self):
+        """保存: ファイル済みなら上書き、未保存なら「名前をつけて保存」。"""
+        if self.currentProjectPath is not None:
+            if self._saveProjectTo(self.currentProjectPath):
+                self._closeAfterSaveIfNeeded()
+            return
+        self.saveProjectAs()
+
+    def saveProjectAs(self):
+        """「名前をつけて保存」: 常に保存先を尋ねる。"""
         self._startSaveProject()
 
     def loadProject(self):
@@ -432,12 +472,8 @@ class MainWindow(QMainWindow):
                 self.chartAreaCanvas.syncWidth()
             elif action == "saveProject":
                 target = path if path.endswith(".beaproj") else f"{path}.beaproj"
-                saveProject(self.editing.chart, Path(target), self.bgmPath)
-                self.currentProjectPath = Path(target)
-                self.markSaved()
-                if self._closeAfterSave:
-                    self._closeAfterSave = False
-                    self.close()
+                if self._saveProjectTo(Path(target)):
+                    self._closeAfterSaveIfNeeded()
             elif action == "loadProject":
                 local = self._ensureLocalFile(path)
                 chart, bgm = loadProject(Path(local))

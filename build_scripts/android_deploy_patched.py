@@ -216,7 +216,15 @@ def _install_selective_qtlibs_workaround() -> None:
     PySide6's p4a recipe copies the *entire* ``PySide6/Qt/lib`` directory
     (``shutil.copytree``), so the APK ends up carrying ~80 MB of unused Qt
     libraries (Quick, Qml, Designer, Pdf, ShaderTools, 3D, Graphs, Charts,
-    QuickControls2, ...).  The app only needs Core/Gui/Widgets/Multimedia.
+    QuickControls2, ...).  The app only needs the modules in ``qt_modules``.
+
+    The module list must match what python-for-android writes to the
+    ``qt_libs`` resource: QtLoader eagerly loads every entry in ``qt_libs``
+    (plus their dependencies) before Python starts, so dropping one (for
+    example ``libQt6Network`` when QtMultimedia depends on it) makes the app
+    abort at launch.  ``create_recipe`` receives that same list as
+    ``qt_modules``, so derive the kept libraries from it instead of
+    hardcoding a subset.
 
     Wrap ``create_recipe`` so that, right after it renders the recipe, the
     ``copytree`` call is rewritten to copy only the needed Qt6 modules (plus
@@ -236,6 +244,19 @@ def _install_selective_qtlibs_workaround() -> None:
         component = kwargs.get("component") or ""
         if not generated or "PySide" not in component:
             return
+        # p4a also loads these modules' native libraries from QtLoader, so
+        # every one of them must stay in the APK.
+        qt_modules = kwargs.get("qt_modules") or (
+            "Core",
+            "Gui",
+            "Widgets",
+            "Multimedia",
+            "Network",
+            "Concurrent",
+        )
+        keep = tuple(sorted({str(module) for module in qt_modules if module}))
+        if not keep:
+            return
         recipe_file = Path(generated) / "recipes" / component / "__init__.py"
         try:
             text = recipe_file.read_text(encoding="utf-8")
@@ -248,7 +269,7 @@ def _install_selective_qtlibs_workaround() -> None:
         if needle not in text:
             return
         replacement = (
-            "        _keep = ('Core', 'Gui', 'Widgets', 'Multimedia')\n"
+            f"        _keep = {keep!r}\n"
             "        _dest = Path(self.ctx.get_libs_dir(arch.arch))\n"
             "        for _f in lib_dir.iterdir():\n"
             "            if not _f.name.startswith('libQt6') or any(\n"
