@@ -4,7 +4,7 @@ import json
 import struct
 from pathlib import Path
 
-from objects.chart import Chart, Difficulty, ensureLayers
+from objects.chart import Chart, Difficulty, ensureLayers, normalizeLongNotes
 from objects.note import (
     Change,
     CurveType,
@@ -53,6 +53,8 @@ def _fixedDict(v: FixedInteger) -> dict:
 
 
 def chartToDict(chart: Chart) -> dict:
+    # 保存データも常に正規化された状態で書き出す（旧データの不整合を掃除）
+    normalizeLongNotes(chart)
     return {
         "version": chart.version,
         "id": chart.id,
@@ -199,6 +201,7 @@ def chartFromDict(d: dict) -> Chart:
         layers=layers,
     )
     ensureLayers(chart)
+    normalizeLongNotes(chart)
     return chart
 
 
@@ -257,6 +260,8 @@ def _readCurve(f) -> CurveType:
 
 def writeBinary(chart: Chart, path: Path) -> None:
     """バージョン付きで .bea を書き出す（読み込み側は version で分岐する）"""
+    # エクスポートも正規化された状態で書き出す
+    normalizeLongNotes(chart)
     with open(path, "wb") as f:
         f.write(BEA_SIGNATURE)
         f.write(BEA_VERSION.to_bytes(4, "little"))
@@ -398,6 +403,7 @@ def readBinary(path: Path) -> Chart:
         layers=layers,
     )
     ensureLayers(chart)
+    normalizeLongNotes(chart)
     return chart
 
 

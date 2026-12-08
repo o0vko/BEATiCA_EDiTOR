@@ -579,8 +579,8 @@ class DetailsViewWidget(QWidget):
         laneLabel = self.laneLabel
         self.laneSpin = QDoubleSpinBox()
         self.laneSpin.setRange(0.0, Const.LANE_COUNT - 1)
-        self.laneSpin.setDecimals(0)
-        self.laneSpin.setSingleStep(1.0)
+        self.laneSpin.setDecimals(2)
+        self.laneSpin.setSingleStep(0.1)
         self.laneSpin.valueChanged.connect(self.onLaneChanged)
         layout.addWidget(laneLabel)
         layout.addWidget(self.laneSpin)
@@ -590,8 +590,8 @@ class DetailsViewWidget(QWidget):
         widthLabel = self.widthLabel
         self.widthSpin = QDoubleSpinBox()
         self.widthSpin.setRange(1.0, Const.LANE_COUNT)
-        self.widthSpin.setDecimals(0)
-        self.widthSpin.setSingleStep(1.0)
+        self.widthSpin.setDecimals(2)
+        self.widthSpin.setSingleStep(0.1)
         self.widthSpin.valueChanged.connect(self.onWidthChanged)
         layout.addWidget(widthLabel)
         layout.addWidget(self.widthSpin)
@@ -809,6 +809,17 @@ class DetailsViewWidget(QWidget):
         """通常/ロングノーツ alike で「アンカーノーツのid」により判定"""
         return self.editing.skyNoteOf(note) is not None
 
+    def _canOwnSkyNote(self, note) -> bool:
+        """そのノーツ自身がスカイノーツを持てるか。
+
+        ロングノーツは始点だけがスカイノーツを持てる（終点・中継点に
+        別途スカイノーツを付けることはできない）。通常ノーツは常に可。
+        """
+        ln = self._containingLongNote(note)
+        if ln is None or not ln.steps:
+            return True
+        return note.id == ln.steps[0]
+
     def _isConnector(self, note) -> bool:
         ln = self._containingLongNote(note)
         if ln is None or len(ln.steps) < 2:
@@ -888,18 +899,23 @@ class DetailsViewWidget(QWidget):
         self.flickTypeCombo.setCurrentText(first.flickType.name)
         self.flickTypeCombo.blockSignals(False)
 
-        # スカイノーツの付与/解除ボタンの有効/無効
+        # スカイノーツの付与/解除ボタンの有効/無効。
+        # ロングノーツは始点でのみスカイノーツを扱う（終点・中継点に
+        # 別途スカイノーツを付けることはできない）。
+        canEditSky = all(self._canOwnSkyNote(n) for n in selected)
         anySky = any(self._noteHasSky(n) for n in selected)
         allSky = all(self._noteHasSky(n) for n in selected)
-        self.attachSkyButton.setEnabled(not allSky)
+        self.attachSkyButton.setEnabled(canEditSky and not allSky)
         self.detachSkyButton.setEnabled(anySky)
 
         # knot一覧の更新とボタン制御（スカイノーツ時のみ表示）
         _, skyNote = self.editing.selectedSkyNote()
-        hasSky = skyNote is not None
-        # 「付ける」はスカイノーツ時は非表示
-        self.attachSkyButton.setVisible(not hasSky)
-        self.detachSkyButton.setVisible(anySky)
+        # ロングノーツの終点・中継点ではスカイ関連の設定を一切出さない
+        hasSky = skyNote is not None and canEditSky
+        # 「付ける」はスカイノーツ時・スカイを持てないノーツでは非表示
+        self.attachSkyButton.setVisible(canEditSky and not hasSky)
+        # 「外す」はスカイを持っているときだけ
+        self.detachSkyButton.setVisible(hasSky)
         self.knotLabel.setVisible(hasSky)
         self.knotList.setVisible(hasSky)
         self.knotLaneCurveLabel.setVisible(hasSky)

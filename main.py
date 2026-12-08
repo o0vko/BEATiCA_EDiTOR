@@ -486,6 +486,9 @@ class MainWindow(QMainWindow):
                 else:
                     self.bgmPath = None
                 self._refreshAllTimelineViews()
+                # 読み込み後は1小節の1拍目（スナップ位置）へ移動する
+                for tab in self.timelineTabs:
+                    tab.canvas.seekToChartStart()
                 self.markSaved()
             elif action == "exportBinary":
                 target = path if path.endswith(".bea") else f"{path}.bea"

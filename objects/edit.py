@@ -2,7 +2,7 @@ from dataclasses import dataclass, field
 from enum import Enum
 from typing import Any, Literal
 
-from objects.chart import Chart, ensureLayers
+from objects.chart import Chart, ensureLayers, normalizeLongNotes
 from objects.note import (
     Change,
     CurveType,
@@ -441,6 +441,7 @@ class EditingChart:
 
     def __post_init__(self):
         ensureLayers(self.chart)
+        normalizeLongNotes(self.chart)
         self.activeLayerId = self.chart.layers[0].id if self.chart.layers else 0
         self.nextLayerId = (
             max((layer.id for layer in self.chart.layers), default=-1) + 1
@@ -461,6 +462,7 @@ class EditingChart:
     def loadChart(self, chart: Chart):
         """譜面を読み込み、履歴と選択をリセット"""
         ensureLayers(chart)
+        normalizeLongNotes(chart)
         self.chart = chart
         self.selectedNotes = []
         self.actions.clear()
