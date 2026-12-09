@@ -1,19 +1,26 @@
 from PySide6.QtCore import Qt, Signal
 from PySide6.QtWidgets import (
+    QAbstractItemView,
     QCheckBox,
     QComboBox,
     QDoubleSpinBox,
     QFrame,
     QHBoxLayout,
+    QHeaderView,
     QLabel,
     QLineEdit,
     QListWidget,
+    QProxyStyle,
     QPushButton,
     QScrollArea,
     QScroller,
     QSizePolicy,
     QSpinBox,
-    QTabWidget,
+    QStackedWidget,
+    QStyle,
+    QTabBar,
+    QTableWidget,
+    QTableWidgetItem,
     QVBoxLayout,
     QWidget,
 )
@@ -23,6 +30,148 @@ from objects import presets as Presets
 from objects.chart import Difficulty
 from objects.edit import EditingChart
 from objects.note import CurveType, FlickType, LongNoteStepType, NoteFlag
+from objects.stats import calculateStatistics
+
+
+class InactiveTabBarStyle(QProxyStyle):
+    """非アクティブ行のQTabBarで、選択タブを未選択として描画する。
+
+    タブの見た目自体はQt（PySide6）の標準スタイルをそのまま使い、
+    2行に分けたときに両方の行で選択タブが強調されるのを防ぐ。
+    """
+
+    def drawControl(self, element, option, painter, widget=None):
+        if (
+            widget is not None
+            and isinstance(widget, QTabBar)
+            and not bool(widget.property("active"))
+            and element
+            in (
+                QStyle.ControlElement.CE_TabBarTabShape,
+                QStyle.ControlElement.CE_TabBarTabLabel,
+            )
+        ):
+            option.state = option.state & ~QStyle.StateFlag.State_Selected
+        super().drawControl(element, option, painter, widget)
+
+
+class MultiRowTabWidget(QWidget):
+    """見た目はタブのまま、タブを複数行に並べるウィジェット。
+
+    QTabBarは1行しか並べられないため、3個ずつQTabBarへ分割し、
+    選択状態とQStackedWidgetを同期させる。OpenShellの設定のような
+    複数行タブ（3列×2行）を想定している。
+    """
+
+    TABS_PER_ROW = 3
+    currentChanged = Signal(int)
+
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self._currentIndex = -1
+        self._syncing = False
+        self._bars: list[QTabBar] = []
+        self._tabStyle = InactiveTabBarStyle()
+        self._tabStyle.setParent(self)
+
+        self._barContainer = QWidget()
+        self._barLayout = QVBoxLayout(self._barContainer)
+        self._barLayout.setContentsMargins(0, 0, 0, 0)
+        self._barLayout.setSpacing(0)
+
+        self._stack = QStackedWidget()
+        self._stack.setFrameShape(QFrame.Shape.StyledPanel)
+
+        layout = QVBoxLayout(self)
+        layout.setContentsMargins(0, 0, 0, 0)
+        layout.setSpacing(0)
+        layout.addWidget(self._barContainer)
+        layout.addWidget(self._stack, 1)
+
+    def _ensureBar(self, row: int) -> QTabBar:
+        while len(self._bars) <= row:
+            bar = QTabBar()
+            bar.setExpanding(True)
+            bar.setUsesScrollButtons(False)
+            bar.setElideMode(Qt.TextElideMode.ElideRight)
+            bar.setDrawBase(False)
+            bar.setStyle(self._tabStyle)
+            bar.setProperty("active", False)
+            rowIndex = len(self._bars)
+            bar.currentChanged.connect(
+                lambda index, r=rowIndex: self._onBarChanged(r, index)
+            )
+            self._bars.append(bar)
+            self._barLayout.addWidget(bar)
+        return self._bars[row]
+
+    def addTab(self, widget: QWidget, label: str) -> int:
+        index = self._stack.addWidget(widget)
+        row, _col = divmod(index, self.TABS_PER_ROW)
+        bar = self._ensureBar(row)
+
+        self._syncing = True
+        try:
+            tabIndex = bar.addTab(label)
+            bar.setTabToolTip(tabIndex, label)
+
+            if self._currentIndex < 0 and index == 0:
+                self._currentIndex = 0
+                self._stack.setCurrentIndex(0)
+                self._updateActiveBars(0)
+
+            currentRow = self._currentIndex // self.TABS_PER_ROW
+            if row == currentRow:
+                bar.setCurrentIndex(self._currentIndex % self.TABS_PER_ROW)
+            else:
+                bar.setCurrentIndex(-1)
+        finally:
+            self._syncing = False
+        return index
+
+    def _updateActiveBars(self, activeRow: int):
+        """非アクティブ行の選択タブを未選択と同じ見た目にする。"""
+        for row, bar in enumerate(self._bars):
+            active = row == activeRow
+            if bool(bar.property("active")) != active:
+                bar.setProperty("active", active)
+                bar.update()
+
+    def _onBarChanged(self, row: int, index: int):
+        if self._syncing or index < 0:
+            return
+        self.setCurrentIndex(row * self.TABS_PER_ROW + index)
+
+    def count(self) -> int:
+        return self._stack.count()
+
+    def currentIndex(self) -> int:
+        return self._currentIndex
+
+    def setCurrentIndex(self, index: int):
+        if not (0 <= index < self._stack.count()):
+            return
+        changed = index != self._currentIndex
+        self._currentIndex = index
+        row, col = divmod(index, self.TABS_PER_ROW)
+        self._ensureBar(row)
+
+        self._syncing = True
+        try:
+            for barRow, bar in enumerate(self._bars):
+                bar.setCurrentIndex(
+                    col if barRow == row else -1
+                )
+            self._updateActiveBars(row)
+            self._stack.setCurrentIndex(index)
+        finally:
+            self._syncing = False
+
+        if changed:
+            self.currentChanged.emit(index)
+
+    def widget(self, index: int) -> QWidget | None:
+        return self._stack.widget(index)
 
 
 class DetailsViewWidget(QWidget):
@@ -37,6 +186,8 @@ class DetailsViewWidget(QWidget):
     removeKnotRequested = Signal()
     # 選択中knotの補間曲線（lane用とpositionY用）を変更。None は「自動」
     skyKnotCurveChanged = Signal(int, object, object)
+    # 選択中knotの位置（beat, lane, positionY）を数値入力で変更
+    skyKnotPositionChanged = Signal(int, float, float, float)
     # 他レイヤーのノーツ表示モード変更（True=すべて薄く表示, False=選択のみ）
     otherLayerModeChanged = Signal(bool)
     # 指定小節へ移動（1始まりの通し番号）
@@ -57,11 +208,7 @@ class DetailsViewWidget(QWidget):
         layout = QVBoxLayout()
         layout.setAlignment(Qt.AlignmentFlag.AlignTop)
 
-        self.tabs = QTabWidget()
-        # タブが溢れたら横スクロール（スマホで4タブが入りきらない対策）
-        tabBar = self.tabs.tabBar()
-        if hasattr(tabBar, "setUsesScrollButtons"):
-            tabBar.setUsesScrollButtons(True)
+        self.tabs = MultiRowTabWidget()
 
         # 譜面プロパティタブ
         self.setupChartTab()
@@ -83,11 +230,20 @@ class DetailsViewWidget(QWidget):
         self.setupPresetTab()
         self.tabs.addTab(self.presetTab, "プリセット")
 
+        # 統計タブ
+        self.setupStatsTab()
+        self._statsTabIndex = self.tabs.addTab(self.statsTab, "統計")
+        self.tabs.currentChanged.connect(self._onTabChanged)
+
         layout.addWidget(self.tabs)
         self.setLayout(layout)
 
+        # 詳細画面からの編集だけでなく、タイムライン側の編集でも更新する
+        self.chartChanged.connect(self.refreshStatistics)
+
         self.refreshLayerList()
         self.refreshChartInfo()
+        self.refreshStatistics()
 
     def enableTouchScrolling(self):
         """モバイル: 各タブのスクロール領域をスワイプでスクロール可能にする。"""
@@ -458,26 +614,24 @@ class DetailsViewWidget(QWidget):
 
         songIdLabel = QLabel("楽曲ID")
         self.songId = QLineEdit(text=self.editing.chart.id)
-        self.songId.textChanged.connect(lambda v: setattr(self.editing.chart, "id", v))
+        self.songId.textChanged.connect(self.onSongIdChanged)
 
         difficultyTypeLabel = QLabel("難易度タイプ")
         self.difficultyType = QComboBox()
         for difficulty in Difficulty:
             self.difficultyType.addItem(difficulty.name.capitalize(), difficulty.value)
-        self.difficultyType.activated.connect(
-            lambda i: setattr(
-                self.editing.chart, "difficultyType", tuple(Difficulty)[i]
-            )
-        )
+        self.difficultyType.activated.connect(self.onDifficultyTypeChanged)
 
         difficultyLabel = QLabel("難易度")
         self.difficulty = QHBoxLayout()
 
         self.difficultyMajor = QSpinBox()
         self.difficultyMajor.setRange(0, 999)
+        self.difficultyMajor.setKeyboardTracking(False)
         self.difficultyMajor.setValue(self.editing.chart.difficulty.major)
         self.difficultyMinor = QSpinBox()
         self.difficultyMinor.setRange(1, 999)
+        self.difficultyMinor.setKeyboardTracking(False)
         self.difficultyMinor.setValue(self.editing.chart.difficulty.minor)
 
         self.difficultyMajor.setSizePolicy(
@@ -487,12 +641,8 @@ class DetailsViewWidget(QWidget):
             QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Preferred
         )
 
-        self.difficultyMajor.valueChanged.connect(
-            lambda v: setattr(self.editing.chart.difficulty, "major", v)
-        )
-        self.difficultyMinor.valueChanged.connect(
-            lambda v: setattr(self.editing.chart.difficulty, "minor", v)
-        )
+        self.difficultyMajor.valueChanged.connect(self.onDifficultyMajorChanged)
+        self.difficultyMinor.valueChanged.connect(self.onDifficultyMinorChanged)
 
         self.difficulty.addWidget(self.difficultyMajor)
         self.difficulty.addWidget(QLabel("."))
@@ -501,6 +651,7 @@ class DetailsViewWidget(QWidget):
         offsetLabel = QLabel("オフセット (ms)")
         self.offset = QDoubleSpinBox()
         self.offset.setRange(-60000.0, 60000.0)
+        self.offset.setKeyboardTracking(False)
         self.offset.setDecimals(1)
         self.offset.setSingleStep(1.0)
         self.offset.setValue(self.editing.chart.offset)
@@ -520,6 +671,7 @@ class DetailsViewWidget(QWidget):
         laneExtLabel = QLabel("拡張レーン (両端に追加)")
         self.laneExtension = QSpinBox()
         self.laneExtension.setRange(0, 64)
+        self.laneExtension.setKeyboardTracking(False)
         self.laneExtension.setValue(self.editing.chart.laneExtension)
         self.laneExtension.setToolTip(
             "両端に追加するレーン数。1で左右に1レーンずつ増える。"
@@ -555,6 +707,75 @@ class DetailsViewWidget(QWidget):
         self.difficultyType.setCurrentIndex(index)
         self.difficultyType.blockSignals(False)
 
+    def setupStatsTab(self):
+        layout = QVBoxLayout()
+        layout.setAlignment(Qt.AlignmentFlag.AlignTop)
+
+        self.statsTable = QTableWidget(0, 2)
+        self.statsTable.setHorizontalHeaderLabels(["項目", "数"])
+        self.statsTable.verticalHeader().setVisible(False)
+        self.statsTable.setEditTriggers(
+            QAbstractItemView.EditTrigger.NoEditTriggers
+        )
+        self.statsTable.setSelectionMode(
+            QAbstractItemView.SelectionMode.NoSelection
+        )
+        self.statsTable.horizontalHeader().setSectionResizeMode(
+            0, QHeaderView.ResizeMode.Stretch
+        )
+        self.statsTable.horizontalHeader().setSectionResizeMode(
+            1, QHeaderView.ResizeMode.ResizeToContents
+        )
+        layout.addWidget(self.statsTable)
+
+        self.statsComboNote = QLabel(
+            "コンボ: 通常ノーツ +1\n"
+            "ロング: 始点/終点が「なし」以外 +1、中間点が「不可視」以外 +1、\n"
+            "長さ8分音符ごとに+1（BPMが240以上の場合は4分音符単位）"
+        )
+        self.statsComboNote.setWordWrap(True)
+        layout.addWidget(self.statsComboNote)
+
+        self.statsTab = QWidget()
+        self.statsTab.setLayout(layout)
+
+    def _onTabChanged(self, index: int):
+        if index == getattr(self, "_statsTabIndex", -1):
+            self.refreshStatistics()
+
+    def refreshStatistics(self):
+        """統計タブの表示を現在の譜面で更新する。"""
+        if not hasattr(self, "statsTable"):
+            return
+
+        stats = calculateStatistics(self.editing.chart)
+        rows = (
+            ("タップ", stats.taps),
+            ("トレース", stats.traces),
+            ("フリック", stats.flicks),
+            ("フリックトレース", stats.flick_traces),
+            ("ロングノーツ", stats.holds),
+            ("ロング中間点", stats.connectors),
+            ("スカイノーツ", stats.skies),
+            ("総ノーツ数", stats.total),
+            ("コンボ", stats.combo),
+        )
+
+        self.statsTable.setRowCount(len(rows))
+        for row, (label, value) in enumerate(rows):
+            labelItem = QTableWidgetItem(label)
+            valueItem = QTableWidgetItem(str(value))
+            valueItem.setTextAlignment(
+                Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter
+            )
+            if label == "コンボ":
+                font = valueItem.font()
+                font.setBold(True)
+                valueItem.setFont(font)
+                labelItem.setFont(font)
+            self.statsTable.setItem(row, 0, labelItem)
+            self.statsTable.setItem(row, 1, valueItem)
+
     def setupNoteTab(self):
         layout = QVBoxLayout()
         layout.setAlignment(Qt.AlignmentFlag.AlignTop)
@@ -570,6 +791,7 @@ class DetailsViewWidget(QWidget):
         self.beatSpin.setRange(-9999.0, 9999.0)
         self.beatSpin.setDecimals(3)
         self.beatSpin.setSingleStep(0.25)
+        self.beatSpin.setKeyboardTracking(False)
         self.beatSpin.valueChanged.connect(self.onBeatChanged)
         layout.addWidget(beatLabel)
         layout.addWidget(self.beatSpin)
@@ -581,6 +803,7 @@ class DetailsViewWidget(QWidget):
         self.laneSpin.setRange(0.0, Const.LANE_COUNT - 1)
         self.laneSpin.setDecimals(2)
         self.laneSpin.setSingleStep(0.1)
+        self.laneSpin.setKeyboardTracking(False)
         self.laneSpin.valueChanged.connect(self.onLaneChanged)
         layout.addWidget(laneLabel)
         layout.addWidget(self.laneSpin)
@@ -592,6 +815,7 @@ class DetailsViewWidget(QWidget):
         self.widthSpin.setRange(1.0, Const.LANE_COUNT)
         self.widthSpin.setDecimals(2)
         self.widthSpin.setSingleStep(0.1)
+        self.widthSpin.setKeyboardTracking(False)
         self.widthSpin.valueChanged.connect(self.onWidthChanged)
         layout.addWidget(widthLabel)
         layout.addWidget(self.widthSpin)
@@ -603,7 +827,23 @@ class DetailsViewWidget(QWidget):
         layout.addWidget(self.noteLayerLabel)
         layout.addWidget(self.noteLayerCombo)
 
-        # トレース
+        # ロングノーツ始点/終点タイプ（normal/trace/hidden）
+        self.holdStartTypeLabel = QLabel("ロング始点タイプ")
+        self.holdStartTypeCombo = QComboBox()
+        self.holdEndTypeLabel = QLabel("ロング終点タイプ")
+        self.holdEndTypeCombo = QComboBox()
+        for combo in (self.holdStartTypeCombo, self.holdEndTypeCombo):
+            combo.addItem("通常", NoteFlag.longNote)
+            combo.addItem("トレース", NoteFlag.trace)
+            combo.addItem("なし", NoteFlag.hidden)
+        self.holdStartTypeCombo.activated.connect(self.onHoldStartTypeChanged)
+        self.holdEndTypeCombo.activated.connect(self.onHoldEndTypeChanged)
+        layout.addWidget(self.holdStartTypeLabel)
+        layout.addWidget(self.holdStartTypeCombo)
+        layout.addWidget(self.holdEndTypeLabel)
+        layout.addWidget(self.holdEndTypeCombo)
+
+        # トレース（通常ノーツ用）
         self.traceCheck = QCheckBox("トレース")
         self.traceCheck.toggled.connect(self.onTraceChanged)
         layout.addWidget(self.traceCheck)
@@ -654,6 +894,37 @@ class DetailsViewWidget(QWidget):
         self.knotList.itemSelectionChanged.connect(self.onKnotSelectionChanged)
         layout.addWidget(self.knotList)
 
+        # knot の数値入力（ノーツの beat/lane と同じように直接指定できる）
+        self.knotBeatLabel = QLabel("knot 拍 (beat)")
+        self.knotBeatSpin = QDoubleSpinBox()
+        self.knotBeatSpin.setRange(-9999.0, 9999.0)
+        self.knotBeatSpin.setDecimals(3)
+        self.knotBeatSpin.setKeyboardTracking(False)
+        self.knotBeatSpin.setSingleStep(0.25)
+        self.knotBeatSpin.valueChanged.connect(self.onKnotPositionChanged)
+        layout.addWidget(self.knotBeatLabel)
+        layout.addWidget(self.knotBeatSpin)
+
+        self.knotLaneLabel = QLabel("knot レーン (lane)")
+        self.knotLaneSpin = QDoubleSpinBox()
+        self.knotLaneSpin.setRange(0.0, float(Const.LANE_COUNT))
+        self.knotLaneSpin.setDecimals(2)
+        self.knotLaneSpin.setKeyboardTracking(False)
+        self.knotLaneSpin.setSingleStep(0.1)
+        self.knotLaneSpin.valueChanged.connect(self.onKnotPositionChanged)
+        layout.addWidget(self.knotLaneLabel)
+        layout.addWidget(self.knotLaneSpin)
+
+        self.knotYLabel = QLabel("knot 高さ (Y)")
+        self.knotYSpin = QDoubleSpinBox()
+        self.knotYSpin.setRange(0.0, Const.POSITION_Y_VIEW_MAX)
+        self.knotYSpin.setDecimals(2)
+        self.knotYSpin.setKeyboardTracking(False)
+        self.knotYSpin.setSingleStep(0.1)
+        self.knotYSpin.valueChanged.connect(self.onKnotPositionChanged)
+        layout.addWidget(self.knotYLabel)
+        layout.addWidget(self.knotYSpin)
+
         # knot から次の knot への補間曲線（lane と positionY を個別に指定）
         self.knotLaneCurveLabel = QLabel("スカイ曲線 (lane)")
         self.knotLaneCurveCombo = QComboBox()
@@ -686,10 +957,15 @@ class DetailsViewWidget(QWidget):
             self.laneSpin,
             self.widthSpin,
             self.noteLayerCombo,
+            self.holdStartTypeCombo,
+            self.holdEndTypeCombo,
             self.flickTypeCombo,
             self.curveTypeCombo,
             self.stepTypeCombo,
             self.knotList,
+            self.knotBeatSpin,
+            self.knotLaneSpin,
+            self.knotYSpin,
         ):
             w.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
 
@@ -716,18 +992,34 @@ class DetailsViewWidget(QWidget):
             return
         laneCurve = self.knotLaneCurveCombo.itemData(index)
         positionCurve = self.knotPositionCurveCombo.itemData(index)
+        before = self.editing.captureState()
         self.skyKnotCurveChanged.emit(row, laneCurve, positionCurve)
+        if self.editing.recordStateChange(before):
+            self.chartChanged.emit()
 
     def refreshKnotCurveControls(self):
-        """選択中knotの補間曲線コンボを現在値に合わせる"""
+        """選択中knotの補間曲線コンボと数値入力を現在値に合わせる"""
         _note, skyNote = self.editing.selectedSkyNote()
         row = self.editing.selectedKnotIndex
         floatings = skyNote.floatings if skyNote is not None else []
         enabled = bool(floatings) and row is not None and 0 <= row < len(floatings)
-        for combo in (self.knotLaneCurveCombo, self.knotPositionCurveCombo):
-            combo.setEnabled(enabled)
+        for widget in (
+            self.knotLaneCurveCombo,
+            self.knotPositionCurveCombo,
+            self.knotBeatSpin,
+            self.knotLaneSpin,
+            self.knotYSpin,
+        ):
+            widget.setEnabled(enabled)
         if not enabled:
             return
+
+        # 拡張レーンを含めたknot laneの範囲（右端はLANE_COUNT本目の線）
+        ext = max(0, int(getattr(self.editing.chart, "laneExtension", 0)))
+        self.knotLaneSpin.setRange(
+            float(-ext), float(Const.LANE_COUNT + ext)
+        )
+
         floating = floatings[row]
         for combo, curve in (
             (self.knotLaneCurveCombo, floating.laneCurveType),
@@ -738,6 +1030,30 @@ class DetailsViewWidget(QWidget):
             index = 0 if curve is None else combo.findData(curve)
             combo.setCurrentIndex(max(index, 0))
             combo.blockSignals(False)
+
+        for spin, value in (
+            (self.knotBeatSpin, floating.beat),
+            (self.knotLaneSpin, floating.lane),
+            (self.knotYSpin, floating.positionY),
+        ):
+            spin.blockSignals(True)
+            spin.setValue(value)
+            spin.blockSignals(False)
+
+    def onKnotPositionChanged(self, _value: float | None = None):
+        """knotのbeat/lane/Y数値入力を反映する"""
+        row = self.editing.selectedKnotIndex
+        if row is None or row < 0:
+            return
+        before = self.editing.captureState()
+        self.skyKnotPositionChanged.emit(
+            row,
+            self.knotBeatSpin.value(),
+            self.knotLaneSpin.value(),
+            self.knotYSpin.value(),
+        )
+        if self.editing.recordStateChange(before):
+            self.chartChanged.emit()
 
     def refreshKnotList(self):
         """選択スカイノーツのknot一覧を更新"""
@@ -761,19 +1077,25 @@ class DetailsViewWidget(QWidget):
         self.refreshKnotCurveControls()
 
     def onBeatChanged(self, value: float):
+        before = self.editing.captureState()
         for note in self.editing.selectedNotes:
             note.beat = value
         self.editing.chart.notes.sort(key=lambda n: n.beat)
+        self.editing.recordStateChange(before)
         self.chartChanged.emit()
 
     def onLaneChanged(self, value: float):
+        before = self.editing.captureState()
         for note in self.editing.selectedNotes:
             note.lane = value
+        self.editing.recordStateChange(before)
         self.chartChanged.emit()
 
     def onWidthChanged(self, value: float):
+        before = self.editing.captureState()
         for note in self.editing.selectedNotes:
             note.width = value
+        self.editing.recordStateChange(before)
         self.chartChanged.emit()
 
     def _refreshNoteLayerCombo(self, first=None):
@@ -795,8 +1117,10 @@ class DetailsViewWidget(QWidget):
         layer_id = self.noteLayerCombo.itemData(index)
         if layer_id is None:
             return
+        before = self.editing.captureState()
         for note in self.editing.selectedNotes:
             note.layer = layer_id
+        self.editing.recordStateChange(before)
         self.chartChanged.emit()
 
     def _containingLongNote(self, note):
@@ -827,25 +1151,90 @@ class DetailsViewWidget(QWidget):
         return note.id != ln.steps[0] and note.id != ln.steps[-1]
 
     def onTraceChanged(self, checked: bool):
+        before = self.editing.captureState()
         for note in self.editing.selectedNotes:
-            # 中継点（コネクター）はトレース非対応
-            if self._isConnector(note):
+            # ロングノーツの始点/終点は専用のタイプコンボで設定する
+            if self._containingLongNote(note) is not None:
                 continue
             note.flag = NoteFlag.trace if checked else NoteFlag.none
+        self.editing.recordStateChange(before)
         self.chartChanged.emit()
+
+    def _setHoldEndpointFlag(self, target: NoteFlag, isStart: bool):
+        """選択中のロングノーツ始点/終点のタイプを変更する。"""
+        before = self.editing.captureState()
+        changed = False
+        for note in self.editing.selectedNotes:
+            longNote = self._containingLongNote(note)
+            if longNote is None or not longNote.steps:
+                continue
+            targetId = (
+                longNote.steps[0] if isStart else longNote.steps[-1]
+            )
+            if note.id != targetId:
+                continue
+            if note.flag != target:
+                note.flag = target
+                changed = True
+        if changed:
+            self.editing.recordStateChange(before)
+            self.chartChanged.emit()
+
+    def onHoldStartTypeChanged(self, index: int):
+        target = self.holdStartTypeCombo.itemData(index)
+        if target is not None:
+            self._setHoldEndpointFlag(target, True)
+
+    def onHoldEndTypeChanged(self, index: int):
+        target = self.holdEndTypeCombo.itemData(index)
+        if target is not None:
+            self._setHoldEndpointFlag(target, False)
 
     def onFlickTypeChanged(self, index: int):
         flick = self.flickTypeCombo.itemData(index)
+        before = self.editing.captureState()
         for note in self.editing.selectedNotes:
+            # 中間点（コネクター）はフリック非対応
+            if self._isConnector(note):
+                continue
             note.flickType = flick
+        self.editing.recordStateChange(before)
+        self.chartChanged.emit()
+
+    def onSongIdChanged(self, value: str):
+        before = self.editing.captureState()
+        self.editing.chart.id = value
+        self.editing.recordStateChange(before)
+        self.chartChanged.emit()
+
+    def onDifficultyTypeChanged(self, index: int):
+        before = self.editing.captureState()
+        self.editing.chart.difficultyType = tuple(Difficulty)[index]
+        self.editing.recordStateChange(before)
+        self.chartChanged.emit()
+
+    def onDifficultyMajorChanged(self, value: int):
+        before = self.editing.captureState()
+        self.editing.chart.difficulty.major = value
+        self.editing.recordStateChange(before)
+        self.chartChanged.emit()
+
+    def onDifficultyMinorChanged(self, value: int):
+        before = self.editing.captureState()
+        self.editing.chart.difficulty.minor = value
+        self.editing.recordStateChange(before)
         self.chartChanged.emit()
 
     def onOffsetChanged(self, value: float):
+        before = self.editing.captureState()
         self.editing.chart.offset = value
+        self.editing.recordStateChange(before)
         self.chartChanged.emit()
 
     def onLaneExtensionChanged(self, value: int):
+        before = self.editing.captureState()
         self.editing.chart.laneExtension = int(value)
+        self.editing.recordStateChange(before)
         self.chartChanged.emit()
 
     def onCurveTypeChanged(self, index: int):
@@ -853,17 +1242,21 @@ class DetailsViewWidget(QWidget):
         # 選択中のロングノーツのステップ（始点・中間点）のcurveTypeを変更。
         # 各ステップのcurveTypeは「そのステップから次ステップへの区間」に適用される
         # （MMWのdrawHoldCurveがstart.easeを使うのと同じ）。
+        before = self.editing.captureState()
         for note in self.editing.selectedNotes:
             if self._containingLongNote(note) is not None:
                 note.curveType = curve
+        self.editing.recordStateChange(before)
         self.chartChanged.emit()
 
     def onStepTypeChanged(self, index: int):
         step_type = self.stepTypeCombo.itemData(index)
         # 選択中のロングノーツ中間点（コネクター）の種類を変更
+        before = self.editing.captureState()
         for note in self.editing.selectedNotes:
             if self._isConnector(note):
                 note.longNoteStep = step_type
+        self.editing.recordStateChange(before)
         self.chartChanged.emit()
 
     def updateNoteInfo(self):
@@ -899,6 +1292,31 @@ class DetailsViewWidget(QWidget):
         self.flickTypeCombo.setCurrentText(first.flickType.name)
         self.flickTypeCombo.blockSignals(False)
 
+        # ロングノーツ始点/終点タイプ
+        firstLongNote = self._containingLongNote(first)
+        isHoldStart = (
+            firstLongNote is not None
+            and bool(firstLongNote.steps)
+            and first.id == firstLongNote.steps[0]
+        )
+        isHoldEnd = (
+            firstLongNote is not None
+            and bool(firstLongNote.steps)
+            and first.id == firstLongNote.steps[-1]
+        )
+        isConnector = self._isConnector(first)
+        for combo in (self.holdStartTypeCombo, self.holdEndTypeCombo):
+            combo.blockSignals(True)
+            flag = (
+                first.flag
+                if first.flag
+                in (NoteFlag.longNote, NoteFlag.trace, NoteFlag.hidden)
+                else NoteFlag.longNote
+            )
+            index = combo.findData(flag)
+            combo.setCurrentIndex(max(index, 0))
+            combo.blockSignals(False)
+
         # スカイノーツの付与/解除ボタンの有効/無効。
         # ロングノーツは始点でのみスカイノーツを扱う（終点・中継点に
         # 別途スカイノーツを付けることはできない）。
@@ -918,6 +1336,12 @@ class DetailsViewWidget(QWidget):
         self.detachSkyButton.setVisible(hasSky)
         self.knotLabel.setVisible(hasSky)
         self.knotList.setVisible(hasSky)
+        self.knotBeatLabel.setVisible(hasSky)
+        self.knotBeatSpin.setVisible(hasSky)
+        self.knotLaneLabel.setVisible(hasSky)
+        self.knotLaneSpin.setVisible(hasSky)
+        self.knotYLabel.setVisible(hasSky)
+        self.knotYSpin.setVisible(hasSky)
         self.knotLaneCurveLabel.setVisible(hasSky)
         self.knotLaneCurveCombo.setVisible(hasSky)
         self.knotPositionCurveLabel.setVisible(hasSky)
@@ -930,8 +1354,17 @@ class DetailsViewWidget(QWidget):
 
         # ロングノーツが選択されているか確認（steps所属で判定）
         longNotes = [n for n in selected if self._containingLongNote(n) is not None]
-        # 中継点（コネクター）ではトレースチェックを非表示
-        self.traceCheck.setVisible(not self._isConnector(first))
+        self.holdStartTypeLabel.setVisible(isHoldStart)
+        self.holdStartTypeCombo.setVisible(isHoldStart)
+        self.holdEndTypeLabel.setVisible(isHoldEnd)
+        self.holdEndTypeCombo.setVisible(isHoldEnd)
+        # 始点/終点は専用コンボ、中間点はタイプ設定なし、通常ノーツはチェック
+        self.traceCheck.setVisible(
+            not isConnector and not isHoldStart and not isHoldEnd
+        )
+        # フリックは始点/終点/通常ノーツのみ（中間点は非対応）
+        self.flickTypeLabel.setVisible(not isConnector)
+        self.flickTypeCombo.setVisible(not isConnector)
         showCurve = bool(longNotes) or hasSky
         self.curveTypeLabel.setVisible(showCurve)
         self.curveTypeCombo.setVisible(showCurve)
@@ -968,6 +1401,10 @@ class DetailsViewWidget(QWidget):
             self.widthSpin,
             self.noteLayerLabel,
             self.noteLayerCombo,
+            self.holdStartTypeLabel,
+            self.holdStartTypeCombo,
+            self.holdEndTypeLabel,
+            self.holdEndTypeCombo,
             self.traceCheck,
             self.flickTypeLabel,
             self.flickTypeCombo,
@@ -979,6 +1416,12 @@ class DetailsViewWidget(QWidget):
             self.detachSkyButton,
             self.knotLabel,
             self.knotList,
+            self.knotBeatLabel,
+            self.knotBeatSpin,
+            self.knotLaneLabel,
+            self.knotLaneSpin,
+            self.knotYLabel,
+            self.knotYSpin,
             self.knotLaneCurveLabel,
             self.knotLaneCurveCombo,
             self.knotPositionCurveLabel,
@@ -993,6 +1436,8 @@ class DetailsViewWidget(QWidget):
             self.beatSpin,
             self.laneSpin,
             self.widthSpin,
+            self.holdStartTypeCombo,
+            self.holdEndTypeCombo,
             self.traceCheck,
             self.flickTypeCombo,
             self.attachSkyButton,
@@ -1004,5 +1449,9 @@ class DetailsViewWidget(QWidget):
             widget.setEnabled(enabled)
         self.curveTypeCombo.setEnabled(
             enabled
-            and any(n.flag == NoteFlag.longNote for n in self.editing.selectedNotes)
+            and any(
+                self._containingLongNote(n) is not None
+                or self.editing.skyNoteOf(n) is not None
+                for n in self.editing.selectedNotes
+            )
         )

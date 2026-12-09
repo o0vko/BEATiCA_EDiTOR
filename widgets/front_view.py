@@ -1,4 +1,5 @@
 import itertools
+from collections.abc import Callable
 
 from PySide6.QtCore import QPoint, QRect, QRectF, Qt
 from PySide6.QtGui import (
@@ -13,7 +14,14 @@ from PySide6.QtWidgets import QMenu, QWidget
 
 from etc import constants as Const
 from objects.edit import EditingChart
-from objects.note import CurveType, LongNoteStepType, Note, NoteFlag, SkyNote
+from objects.note import (
+    CurveType,
+    FlickType,
+    LongNoteStepType,
+    Note,
+    NoteFlag,
+    SkyNote,
+)
 from widgets.frame_clock import FrameClock
 
 
@@ -29,6 +37,10 @@ def _ease(curveType: CurveType, t: float) -> float:
     if curveType == CurveType.easeOutIn:
         return 1 - (-2 * t + 2) ** 2 / 2 if t < 0.5 else 2 * t * t
     return t
+
+
+# スカイ曲線の「自動」フォールバック。CurveType固定か、beat→CurveTypeの関数。
+SkyCurveResolver = CurveType | Callable[[float], CurveType]
 
 
 class FrontViewWidget(QWidget):
@@ -49,6 +61,20 @@ class FrontViewWidget(QWidget):
         self.skyTraceNotePixMap = QPixmap(
             Const.assetPath("images", "sky_trace_note.png")
         )
+        self.skyFlickNotePixMap = QPixmap(
+            Const.assetPath("images", "sky_flick_note.png")
+        )
+        self.skyFlickTraceNotePixMap = QPixmap(
+            Const.assetPath("images", "sky_flick_trace_note.png")
+        )
+        # knot（スカイノーツの制御点）用テクスチャ。
+        # ノーツ絵を引き伸ばすと通常ノーツに見えるため、専用のknot絵を貼る。
+        # 専用画像が無い場合はタイムラインのコネクター絵で代用する。
+        self.knotPixMap = QPixmap(Const.assetPath("images", "sky_note_knot.png"))
+        if self.knotPixMap.isNull():
+            self.knotPixMap = QPixmap(
+                Const.assetPath("images", "long_note_connector.png")
+            )
         # 縮小済みスカイノーツ絵のキャッシュ（(cacheKey, w, h) -> pixmap）
         self._skyPixmapCache: tuple | None = None
         # 背景（黒＋グリッド）のキャッシュ（(w, h, division, ext) -> pixmap）
@@ -57,6 +83,8 @@ class FrontViewWidget(QWidget):
         # ドラッグ中のスカイノーツ
         self.draggingNote: Note | None = None
         self.draggingSkyNote: SkyNote | None = None
+        # スカイドラッグのUndo用スナップショット
+        self._dragStartState = None
 
         # 再生位置の変化に合わせて再描画。画面のリフレッシュ周期
         # （vsync相当）に合わせる。固定16msや33msだと位相がずれて
@@ -111,9 +139,13 @@ class FrontViewWidget(QWidget):
         ext = self._laneExtension()
         return self.MARGIN + (lane + ext) * self._laneWidth()
 
-    def laneCenterToX(self, lane: float) -> float:
-        """レーン中心の画面X座標（スカイノーツの lane は中心を表す）"""
-        return self.laneToX(lane) + self._laneWidth() / 2
+    def skyLaneToX(self, lane: float) -> float:
+        """スカイノーツの lane を画面X座標へ変換する。
+
+        スカイノーツの lane はノーツの中心（レーン境界の座標）なので、
+        レーン左端と同じ変換でよい。+0.5レーンするとノーツとずれる。
+        """
+        return self.laneToX(lane)
 
     def xToLane(self, x: float) -> float:
         lw = self._laneWidth()
@@ -162,45 +194,162 @@ class FrontViewWidget(QWidget):
 
     # --- スカイノーツのY座標（拍で補間） ---
     def getSkyPositionYAt(
-        self, skyNote: SkyNote, beat: float, curveType: CurveType = CurveType.linear
+        self,
+        skyNote: SkyNote,
+        beat: float,
+        curveType: SkyCurveResolver = CurveType.linear,
     ) -> float:
         return self._interpSky(skyNote, beat, curveType, "positionY")
 
     def getSkyLaneAt(
-        self, skyNote: SkyNote, beat: float, curveType: CurveType = CurveType.linear
+        self,
+        skyNote: SkyNote,
+        beat: float,
+        curveType: SkyCurveResolver = CurveType.linear,
     ) -> float:
         return self._interpSky(skyNote, beat, curveType, "lane")
+
+    @staticmethod
+    def _resolveSkyCurve(
+        explicit: CurveType | None,
+        fallback: SkyCurveResolver,
+        beat: float,
+    ) -> CurveType:
+        """knotの明示曲線が無い場合の「自動」曲線を解決する。"""
+        if explicit is not None:
+            return explicit
+        if callable(fallback):
+            return fallback(beat)
+        return fallback
+
+    def _interpPoints(
+        self,
+        points: list,
+        beat: float,
+        valueOf: Callable,
+        curveOf: Callable,
+        curveType: SkyCurveResolver,
+    ) -> float:
+        points = sorted(points, key=lambda f: f.beat)
+        if not points:
+            return 0.0
+        if beat <= points[0].beat:
+            return valueOf(points[0])
+        if beat >= points[-1].beat:
+            return valueOf(points[-1])
+        for a, b in itertools.pairwise(points):
+            if a.beat <= beat <= b.beat:
+                if b.beat == a.beat:
+                    return valueOf(b)
+                t = (beat - a.beat) / (b.beat - a.beat)
+                segmentCurve = self._resolveSkyCurve(
+                    curveOf(a), curveType, a.beat
+                )
+                eased = _ease(segmentCurve, t)
+                va = valueOf(a)
+                vb = valueOf(b)
+                return va + (vb - va) * eased
+        return valueOf(points[-1])
 
     def _interpSky(
         self,
         skyNote: SkyNote,
         beat: float,
-        curveType: CurveType,
+        curveType: SkyCurveResolver,
         attr: str,
     ) -> float:
-        points = sorted(skyNote.floatings, key=lambda f: f.beat)
-        if not points:
-            return 0.0
-        if beat <= points[0].beat:
-            return getattr(points[0], attr)
-        if beat >= points[-1].beat:
-            return getattr(points[-1], attr)
-        for a, b in itertools.pairwise(points):
-            if a.beat <= beat <= b.beat:
-                if b.beat == a.beat:
-                    return getattr(b, attr)
-                t = (beat - a.beat) / (b.beat - a.beat)
-                # スカイノーツは lane と positionY で別々の曲線を持てる。
-                # 未設定（旧データ）の場合はノーツ側の curveType にフォールバック。
-                if attr == "lane":
-                    segmentCurve = a.laneCurveType or curveType
-                else:
-                    segmentCurve = a.positionYCurveType or curveType
-                eased = _ease(segmentCurve, t)
-                va = getattr(a, attr)
-                vb = getattr(b, attr)
-                return va + (vb - va) * eased
-        return getattr(points[-1], attr)
+        if attr == "lane":
+            curveOf = lambda f: f.laneCurveType
+        else:
+            curveOf = lambda f: f.positionYCurveType
+        return self._interpPoints(
+            skyNote.floatings,
+            beat,
+            lambda f: getattr(f, attr),
+            curveOf,
+            curveType,
+        )
+
+    def _longNoteSkySteps(
+        self, skyNote: SkyNote, notesById: dict[int, Note] | None = None
+    ) -> list[Note] | None:
+        """スカイノーツがロングノーツのものなら、そのステップをbeat順で返す。"""
+        if notesById is None:
+            notesById = {n.id: n for n in self.editing.chart.notes}
+        for longNote in self.editing.chart.longNotes:
+            if not longNote.steps:
+                continue
+            if (
+                longNote.steps[0] != skyNote.id
+                and longNote.skyNote != skyNote.id
+            ):
+                continue
+            steps = [
+                notesById[stepId]
+                for stepId in longNote.steps
+                if stepId in notesById
+            ]
+            if len(steps) < 2:
+                continue
+            steps.sort(key=lambda n: n.beat)
+            return steps
+        return None
+
+    @staticmethod
+    def _longNoteCurveAt(steps: list[Note], beat: float) -> CurveType:
+        """ロングノーツの指定拍が属する区間のcurveTypeを返す。"""
+        for start, end in itertools.pairwise(steps):
+            if start.beat <= beat <= end.beat:
+                return start.curveType
+        return (
+            steps[0].curveType
+            if beat < steps[0].beat
+            else steps[-1].curveType
+        )
+
+    def _longNoteCenterAt(self, steps: list[Note], beat: float) -> float:
+        """ロングノーツ本体の中心lane（境界座標）を返す。"""
+        if beat <= steps[0].beat:
+            note = steps[0]
+            return note.lane + note.width / 2
+        if beat >= steps[-1].beat:
+            note = steps[-1]
+            return note.lane + note.width / 2
+        section = self._longNoteSectionAt(steps, beat)
+        if section is None:
+            note = steps[0]
+            return note.lane + note.width / 2
+        lane, width = section
+        return lane + width / 2
+
+    def _skyEffectiveLaneAt(
+        self,
+        skyNote: SkyNote,
+        beat: float,
+        curveType: SkyCurveResolver,
+        notesById: dict[int, Note] | None = None,
+        steps: list[Note] | None = None,
+    ) -> float:
+        """正面図で表示するスカイノーツのlaneを返す。
+
+        通常ノーツはknotのlaneをそのまま使う。ロングノーツのスカイは
+        「ロング本体の中心lane」＋「各knotの本体中心からのオフセット」で
+        計算する（加算）。knotのbeatでは必ずknotのlaneと一致する。
+        """
+        if steps is None:
+            steps = self._longNoteSkySteps(skyNote, notesById)
+        if steps is None:
+            return self._interpSky(skyNote, beat, curveType, "lane")
+
+        bodyCenter = self._longNoteCenterAt(steps, beat)
+        offset = self._interpPoints(
+            skyNote.floatings,
+            beat,
+            lambda f: f.lane - self._longNoteCenterAt(steps, f.beat),
+            lambda f: f.laneCurveType,
+            curveType,
+        )
+        return bodyCenter + offset
 
     def setSkyPositionYAt(self, skyNote: SkyNote, beat: float, positionY: float):
         # 同じ拍の浮動点をまとめて更新（単一位置のスカイノーツを一緒に動かす）
@@ -298,10 +447,14 @@ class FrontViewWidget(QWidget):
                 skyNote = skyNotes.get(note.id)
                 if skyNote is not None:
                     # スカイノーツ: X=lane, Y=positionY（拍で補間）
-                    lane = self.getSkyLaneAt(skyNote, currentBeat, note.curveType)
-                    posY = self.getSkyPositionYAt(skyNote, currentBeat, note.curveType)
+                    lane = self._skyEffectiveLaneAt(
+                        skyNote, currentBeat, note.curveType
+                    )
+                    posY = self.getSkyPositionYAt(
+                        skyNote, currentBeat, note.curveType
+                    )
                     self._paintSky(
-                        painter, note, skyNote, self.laneCenterToX(lane), posY
+                        painter, note, skyNote, self.skyLaneToX(lane), posY
                     )
                 else:
                     x = self.laneToX(note.lane)
@@ -332,26 +485,31 @@ class FrontViewWidget(QWidget):
                 if not (min(beats) <= currentBeat <= max(beats)):
                     continue
                 startNote = min(stepNotes, key=lambda n: n.beat)
-                lane = self.getSkyLaneAt(skyNote, currentBeat, startNote.curveType)
-                posY = self.getSkyPositionYAt(
-                    skyNote, currentBeat, startNote.curveType
+                orderedSteps = sorted(stepNotes, key=lambda n: n.beat)
+                # 「自動」曲線はロング本体の区間ごとのcurveTypeに追従する
+                curveAt = lambda b, steps=orderedSteps: self._longNoteCurveAt(
+                    steps, b
                 )
+                # 正面図では「本体中心lane＋knotのオフセット」で表示する（加算）
+                lane = self._skyEffectiveLaneAt(
+                    skyNote, currentBeat, curveAt, notesById, orderedSteps
+                )
+                posY = self.getSkyPositionYAt(skyNote, currentBeat, curveAt)
 
                 # スカイのみを描く。幅はロングノーツの幅の曲線（lane/width補間）に
                 # 追従させる（通常ノーツを重ねて描かない）。
-                orderedSteps = sorted(stepNotes, key=lambda n: n.beat)
                 section = self._longNoteSectionAt(orderedSteps, currentBeat)
                 width = section[1] if section is not None else startNote.width
                 self._paintSky(
                     painter,
                     startNote,
                     skyNote,
-                    self.laneCenterToX(lane),
+                    self.skyLaneToX(lane),
                     posY,
                     width=width,
                 )
 
-            # スカイノーツの制御点（knot）をノーツとして表示
+            # スカイノーツの制御点（knot）を表示
             self._drawSkyKnots(painter)
         finally:
             # 描画中に例外が起きても QPainter を必ず閉じる。
@@ -459,12 +617,15 @@ class FrontViewWidget(QWidget):
         return scaled
 
     def _drawSkyKnots(self, painter: QPainter):
-        """スカイノーツのknotをノーツ絵で描画（選択中は強調）。
+        """スカイノーツのknotをknotテクスチャで描画する（選択中は強調）。
 
         正面図は「現在の再生位置」を表示する図なので、knotも再生位置の
         近くだけ描く（全knotを常時描くと、遠くのスカイノーツが画面に
         残り続けてしまう）。選択中のスカイノーツだけは編集できるよう
         全体を表示する。
+
+        knotをノーツ絵（幅4レーン）で描くと通常ノーツに見えてしまうため、
+        固定サイズのknotテクスチャを貼る。
         """
         currentBeat = self.getCurrentBeat()
         selectedIndex = self.editing.selectedKnotIndex
@@ -472,27 +633,20 @@ class FrontViewWidget(QWidget):
         if self.chartView is not None:
             _note, selectedSky = self.editing.selectedSkyNote()
 
-        # ロングノーツのスカイノーツは「軌跡」を持つので、knotをノーツ絵で
-        # 描くと終点付近が通常ノーツのように見えてしまう。ロングのスカイは
-        # 選択中（＝編集したいとき）だけ表示し、通常時は再生位置のマーカー
-        # （_paintSky）だけにする。
-        longSkyIds = {
-            sky.id
-            for ln in self.editing.chart.longNotes
-            if (sky := self.editing.longNoteSkyNote(ln)) is not None
-        }
-
-        h = Const.NOTE_WIDTH
-        w = max(1, round(4 * self._laneWidth()))
-        pixmap = self.skyNotePixMap
-        scaled = None if pixmap.isNull() else self._scaledSkyPixmap(pixmap, w, h)
+        # knotの表示サイズ。ノーツ幅とは無関係の固定サイズにする。
+        knotSize = float(Const.NOTE_HEIGHT * 4)
+        # 縮小済みknot絵を1フレーム1回だけ作る（knotごとに再スケールしない）
+        knotTexture = None
+        if not self.knotPixMap.isNull():
+            knotTexture = self._scaledSkyPixmap(
+                self.knotPixMap, int(knotSize), int(knotSize)
+            )
+        painter.save()
+        painter.setRenderHint(QPainter.RenderHint.SmoothPixmapTransform, True)
+        notesById = {n.id: n for n in self.editing.chart.notes}
 
         for skyNote in self.editing.chart.skyNotes:
             isSelectedSky = skyNote is selectedSky
-            # ロングノーツのスカイは選択中のみ（終点knotが通常ノーツに見える
-            # のを防ぐ）
-            if not isSelectedSky and skyNote.id in longSkyIds:
-                continue
             # 再生位置付近のknotが無ければ描画しない（選択中は全体表示）
             if not isSelectedSky and not any(
                 abs(f.beat - currentBeat) <= self.NOTE_WINDOW
@@ -501,6 +655,14 @@ class FrontViewWidget(QWidget):
                 continue
 
             ordered = sorted(skyNote.floatings, key=lambda f: f.beat)
+            steps = self._longNoteSkySteps(skyNote, notesById)
+            if steps is not None:
+                curveAt = lambda b, s=steps: self._longNoteCurveAt(s, b)
+            else:
+                note = notesById.get(skyNote.id)
+                curveAt = (
+                    note.curveType if note is not None else CurveType.linear
+                )
 
             # 軌跡（knot 同士を結ぶ曲線）
             if len(ordered) >= 2:
@@ -511,11 +673,12 @@ class FrontViewWidget(QWidget):
                         continue
                     for i in range(17):
                         t = i / 16
-                        eased = _ease(a.laneCurveType or CurveType.linear, t)
-                        lane = a.lane + (b.lane - a.lane) * eased
-                        posYEased = _ease(a.positionYCurveType or CurveType.linear, t)
-                        posY = a.positionY + (b.positionY - a.positionY) * posYEased
-                        x = self.laneCenterToX(lane)
+                        beat = a.beat + (b.beat - a.beat) * t
+                        lane = self._skyEffectiveLaneAt(
+                            skyNote, beat, curveAt, notesById, steps
+                        )
+                        posY = self.getSkyPositionYAt(skyNote, beat, curveAt)
+                        x = self.skyLaneToX(lane)
                         y = self.positionYToY(posY)
                         if first:
                             path.moveTo(x, y)
@@ -532,24 +695,51 @@ class FrontViewWidget(QWidget):
             for index, f in enumerate(ordered):
                 if not isSelectedSky and abs(f.beat - currentBeat) > self.NOTE_WINDOW:
                     continue
-                x = self.laneCenterToX(f.lane) - w / 2
-                y = self.positionYToY(f.positionY) - h / 2
-                if scaled is not None:
+                cx = self.skyLaneToX(f.lane)
+                cy = self.positionYToY(f.positionY)
+                rect = QRectF(
+                    cx - knotSize / 2, cy - knotSize / 2, knotSize, knotSize
+                )
+                if knotTexture is not None:
                     painter.drawPixmap(
-                        QRectF(x, y, w, h), scaled, QRectF(scaled.rect())
+                        rect, knotTexture, QRectF(knotTexture.rect())
                     )
                 else:
-                    painter.setBrush(QColor("#4aa3ff"))
-                    painter.drawRect(QRectF(x, y, w, h))
+                    painter.setPen(QPen(QColor("#0ff"), 1))
+                    painter.setBrush(QColor(0, 255, 255, 120))
+                    painter.drawRect(rect)
 
                 if isSelectedSky and index == selectedIndex:
                     painter.save()
                     painter.setPen(QPen(QColor("#ff0"), 2))
                     painter.setBrush(Qt.BrushStyle.NoBrush)
-                    painter.drawRect(
-                        QRectF(x - 2, y - 2, w + 4, h + 4)
-                    )
+                    painter.drawRect(rect.adjusted(-2, -2, 2, 2))
                     painter.restore()
+
+        painter.restore()
+
+    def _skyNotePixmapFor(self, note: Note) -> QPixmap:
+        """スカイノーツの種類（タップ/トレース/フリック）に応じた絵を返す。"""
+        isTrace = note.flag == NoteFlag.trace
+        isFlick = note.flickType != FlickType.none
+
+        if isFlick:
+            pixmap = (
+                self.skyFlickTraceNotePixMap
+                if isTrace
+                else self.skyFlickNotePixMap
+            )
+            if pixmap.isNull():
+                pixmap = (
+                    self.skyTraceNotePixMap if isTrace else self.skyNotePixMap
+                )
+        elif isTrace:
+            pixmap = self.skyTraceNotePixMap
+            if pixmap.isNull():
+                pixmap = self.skyNotePixMap
+        else:
+            pixmap = self.skyNotePixMap
+        return pixmap
 
     def _paintSky(
         self,
@@ -567,11 +757,7 @@ class FrontViewWidget(QWidget):
         代わりにその幅で描く（ロングノーツの幅の曲線を反映するため）。
         """
         y = self.positionYToY(posY)
-        pixmap = (
-            self.skyTraceNotePixMap
-            if note.flag == NoteFlag.trace
-            else self.skyNotePixMap
-        )
+        pixmap = self._skyNotePixmapFor(note)
         noteWidth = note.width if width is None else width
         w = max(1, round(noteWidth * self._laneWidth()))
         h = Const.NOTE_WIDTH
@@ -616,6 +802,9 @@ class FrontViewWidget(QWidget):
     # --- スカイノーツのドラッグ編集 ---
     def _hitSkyNote(self, pos: QPoint):
         currentBeat = self.getCurrentBeat()
+        notesById = {n.id: n for n in self.editing.chart.notes}
+        # 見た目より当たり判定を広げる（タッチ操作ではさらに広く）
+        pad = 20.0 if getattr(self.chartView, "touchScrollEnabled", False) else 8.0
         for note in self.editing.chart.notes:
             if abs(note.beat - currentBeat) > self.NOTE_WINDOW:
                 continue
@@ -624,14 +813,19 @@ class FrontViewWidget(QWidget):
             )
             if skyNote is None:
                 continue
-            lane = self.getSkyLaneAt(skyNote, currentBeat, note.curveType)
-            x = self.laneCenterToX(lane)
+            lane = self._skyEffectiveLaneAt(
+                skyNote, currentBeat, note.curveType, notesById
+            )
+            x = self.skyLaneToX(lane)
             y = self.positionYToY(
                 self.getSkyPositionYAt(skyNote, currentBeat, note.curveType)
             )
             w = max(1, note.width) * self._laneWidth()
             h = Const.NOTE_WIDTH
-            if abs(pos.x() - x) <= w / 2 and abs(pos.y() - y) <= h:
+            if (
+                abs(pos.x() - x) <= w / 2 + pad
+                and abs(pos.y() - y) <= h + pad
+            ):
                 return note, skyNote
 
         # ロングノーツのスカイノーツ
@@ -659,17 +853,25 @@ class FrontViewWidget(QWidget):
             if not (stepNotes[0].beat <= currentBeat <= stepNotes[-1].beat):
                 continue
             startNote = stepNotes[0]
-            lane = self.getSkyLaneAt(skyNote, currentBeat, startNote.curveType)
-            x = self.laneCenterToX(lane)
+            curveAt = lambda b, steps=stepNotes: self._longNoteCurveAt(
+                steps, b
+            )
+            lane = self._skyEffectiveLaneAt(
+                skyNote, currentBeat, curveAt, notesById, stepNotes
+            )
+            x = self.skyLaneToX(lane)
             y = self.positionYToY(
-                self.getSkyPositionYAt(skyNote, currentBeat, startNote.curveType)
+                self.getSkyPositionYAt(skyNote, currentBeat, curveAt)
             )
             # 描画と同じく幅の曲線（lane/width補間）を当たり判定にも使う
             section = self._longNoteSectionAt(stepNotes, currentBeat)
             noteWidth = section[1] if section is not None else startNote.width
             w = max(1, noteWidth) * self._laneWidth()
             h = Const.NOTE_WIDTH
-            if abs(pos.x() - x) <= w / 2 and abs(pos.y() - y) <= h:
+            if (
+                abs(pos.x() - x) <= w / 2 + pad
+                and abs(pos.y() - y) <= h + pad
+            ):
                 return startNote, skyNote
         return None, None
 
@@ -690,6 +892,7 @@ class FrontViewWidget(QWidget):
             return
         note, skyNote = self._hitSkyNote(event.pos())
         if skyNote is not None:
+            self._dragStartState = self.editing.captureState()
             self.draggingNote = note
             self.draggingSkyNote = skyNote
 
@@ -741,7 +944,7 @@ class FrontViewWidget(QWidget):
         h = Const.NOTE_WIDTH
         w = 4 * self._laneWidth()
         for index, f in enumerate(skyNote.floatings):
-            x = self.laneCenterToX(f.lane) - w / 2
+            x = self.skyLaneToX(f.lane) - w / 2
             y = self.positionYToY(f.positionY) - h / 2
             if x <= pos.x() <= x + w and y <= pos.y() <= y + h:
                 return index
@@ -761,8 +964,17 @@ class FrontViewWidget(QWidget):
         beat = self.getCurrentBeat()
         if not noSnap:
             beat = self.chartView.snapBeat(beat)
-        lane = self.getSkyLaneAt(skyNote, beat)
-        positionY = self.getSkyPositionYAt(skyNote, beat)
+        notesById = {n.id: n for n in self.editing.chart.notes}
+        steps = self._longNoteSkySteps(skyNote, notesById)
+        if steps is not None:
+            curveAt = lambda b, s=steps: self._longNoteCurveAt(s, b)
+        else:
+            curveAt = anchor.curveType
+        # 加算後の実表示位置にknotを追加する（そのbeatではknotのlaneと一致する）
+        lane = self._skyEffectiveLaneAt(
+            skyNote, beat, curveAt, notesById, steps
+        )
+        positionY = self.getSkyPositionYAt(skyNote, beat, curveAt)
         if not noSnap:
             lane = self.chartView.snapLane(lane)
             positionY = round(positionY * 2) / 2
@@ -804,5 +1016,13 @@ class FrontViewWidget(QWidget):
         self.update()
 
     def mouseReleaseEvent(self, event: QMouseEvent):
+        if self._dragStartState is not None:
+            if self.editing.recordStateChange(self._dragStartState):
+                if self.chartView is not None:
+                    self.chartView.chartEdited.emit()
+                    self.chartView.skyKnotsChanged.emit()
+                    self.chartView.update()
+                self.update()
+            self._dragStartState = None
         self.draggingNote = None
         self.draggingSkyNote = None

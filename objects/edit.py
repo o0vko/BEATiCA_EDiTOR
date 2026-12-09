@@ -1,3 +1,5 @@
+from collections.abc import Iterator
+from contextlib import contextmanager
 from dataclasses import dataclass, field
 from enum import Enum
 from typing import Any, Literal
@@ -12,17 +14,21 @@ from objects.note import (
     Note,
     NoteFlag,
     SkyNote,
+    SkyNoteFloating,
 )
 from objects.types import FixedInteger
 
 ActionType = Literal[
     "note_place",
     "note_remove",
+    "long_note_place",
     "long_note_remove",
+    "long_note_connector",
     "long_note_split",
     "long_note_connect",
     "sky_place",
     "sky_remove",
+    "chart_state",
 ]
 
 
@@ -46,6 +52,25 @@ class LongNoteAction(Action):
     data: LongNote
     notes: list[Note]
     skyNote: SkyNote | None = None
+
+
+@dataclass(kw_only=True)
+class LongNotePlaceAction(Action):
+    """ロングノーツを新規配置する。"""
+
+    data: LongNote
+    notes: list[Note]
+    skyNote: SkyNote | None = None
+
+
+@dataclass(kw_only=True)
+class LongNoteConnectorAction(Action):
+    """ロングノーツに中間点（コネクター）を追加する。"""
+
+    data: LongNote
+    note: Note
+    stepsBefore: list[int]
+    stepsAfter: list[int]
 
 
 @dataclass(kw_only=True)
@@ -114,11 +139,48 @@ class EditMode(Enum):
 
 
 @dataclass(kw_only=True)
+class HistoryEntry:
+    """1回のUndo/Redoで戻す/やり直す操作群。"""
+
+    actions: list[Action]
+    selectionBefore: list[int]
+    selectionAfter: list[int]
+
+
+@dataclass
+class ChartState:
+    """直接編集（ドラッグ・リサイズ・数値入力）用の譜面スナップショット。"""
+
+    notes: dict[int, tuple]
+    longNotes: dict[int, tuple]
+    skyNotes: dict[int, tuple]
+    chartMeta: tuple
+    selection: tuple[int, ...]
+
+
+@dataclass
+class ChartStateDiff:
+    """スナップショット間で変更された部分だけを保持する。"""
+
+    notes: dict[int, tuple]
+    longNotes: dict[int, tuple]
+    skyNotes: dict[int, tuple]
+    # 変更が無い場合はNone
+    chartMeta: tuple | None
+
+
+@dataclass(kw_only=True)
+class ChartStateAction(Action):
+    """スナップショット前後の状態を復元するアクション。"""
+
+    before: ChartStateDiff
+    after: ChartStateDiff
+
+
+@dataclass(kw_only=True)
 class EditingChart:
     chart: Chart
     selectedNotes: list[Note] = field(default_factory=list)
-    actions: list[Action] = field(default_factory=list)
-    actionsRev: list[Action] = field(default_factory=list)
     editMode: EditMode = EditMode.SELECT
     nextNoteId: int = field(init=False, default=0)
     # 編集中のスカイノーツの選択中knotインデックス
@@ -126,6 +188,18 @@ class EditingChart:
     # 現在編集中のアクティブレイヤーIDと、新規レイヤー作成用のID
     activeLayerId: int = field(init=False, default=0)
     nextLayerId: int = field(init=False, default=0)
+
+    # MMW4UC方式の履歴: [0, historyCursor) がUndo可能、
+    # [historyCursor, len(history)) がRedo可能。
+    history: list[HistoryEntry] = field(default_factory=list)
+    historyCursor: int = 0
+    _editGroupDepth: int = field(default=0, init=False, repr=False)
+    _groupActions: list[Action] | None = field(
+        default=None, init=False, repr=False
+    )
+    _groupSelectionBefore: list[int] | None = field(
+        default=None, init=False, repr=False
+    )
 
     # --- レイヤー操作 ---
     def activeLayer(self) -> Layer | None:
@@ -420,14 +494,17 @@ class EditingChart:
         return [newMid1, newMid2]
 
     def skyNoteOf(self, note: Note) -> SkyNote | None:
-        """ノーツに紐づくSkyNoteを返す（ロングノーツは本体に紐づく）"""
-        if note.flag == NoteFlag.longNote:
-            longNote = next(
-                (ln for ln in self.chart.longNotes if note.id in ln.steps),
-                None,
-            )
-            if longNote is None:
-                return None
+        """ノーツに紐づくSkyNoteを返す（ロングノーツは本体に紐づく）
+
+        ロングノーツの判定は flag ではなく steps 所属で行う。始点/終点は
+        trace/hidden のタイプを持てるため、flag == longNote で判定すると
+        スカイノーツを見失う。
+        """
+        longNote = next(
+            (ln for ln in self.chart.longNotes if note.id in ln.steps),
+            None,
+        )
+        if longNote is not None:
             return self.longNoteSkyNote(longNote)
         return next((s for s in self.chart.skyNotes if s.id == note.id), None)
 
@@ -454,10 +531,205 @@ class EditingChart:
             + 1
         )
 
+    # --- 履歴（MMW4UC方式） ---
+    def _selectionIds(self) -> list[int]:
+        return [note.id for note in self.selectedNotes]
+
+    def captureState(self) -> ChartState:
+        """直接編集のUndo/Redo用に、譜面の現在状態を保存する。"""
+        return ChartState(
+            notes={
+                note.id: (
+                    note.beat,
+                    note.lane,
+                    note.width,
+                    note.curveType,
+                    note.flickType,
+                    note.flag,
+                    note.layer,
+                    note.skyNote,
+                    note.longNoteStep,
+                )
+                for note in self.chart.notes
+            },
+            longNotes={
+                longNote.id: (
+                    longNote.skyNote,
+                    tuple(longNote.steps),
+                )
+                for longNote in self.chart.longNotes
+            },
+            skyNotes={
+                skyNote.id: tuple(
+                    (
+                        floating.beat,
+                        floating.lane,
+                        floating.positionY,
+                        floating.laneCurveType,
+                        floating.positionYCurveType,
+                    )
+                    for floating in skyNote.floatings
+                )
+                for skyNote in self.chart.skyNotes
+            },
+            chartMeta=(
+                self.chart.id,
+                self.chart.difficultyType,
+                self.chart.difficulty.major,
+                self.chart.difficulty.minor,
+                self.chart.offset,
+                self.chart.laneExtension,
+            ),
+            selection=tuple(self._selectionIds()),
+        )
+
+    @staticmethod
+    def _stateDiff(before: ChartState, after: ChartState) -> ChartStateDiff:
+        noteIds = set(before.notes) | set(after.notes)
+        longNoteIds = set(before.longNotes) | set(after.longNotes)
+        skyNoteIds = set(before.skyNotes) | set(after.skyNotes)
+        return ChartStateDiff(
+            notes={
+                noteId: before.notes[noteId]
+                for noteId in noteIds
+                if before.notes.get(noteId) != after.notes.get(noteId)
+                and noteId in before.notes
+            },
+            longNotes={
+                longNoteId: before.longNotes[longNoteId]
+                for longNoteId in longNoteIds
+                if before.longNotes.get(longNoteId)
+                != after.longNotes.get(longNoteId)
+                and longNoteId in before.longNotes
+            },
+            skyNotes={
+                skyNoteId: before.skyNotes[skyNoteId]
+                for skyNoteId in skyNoteIds
+                if before.skyNotes.get(skyNoteId)
+                != after.skyNotes.get(skyNoteId)
+                and skyNoteId in before.skyNotes
+            },
+            chartMeta=(
+                before.chartMeta if before.chartMeta != after.chartMeta else None
+            ),
+        )
+
+    def recordStateChange(self, before: ChartState) -> bool:
+        """直接編集後の状態を履歴へ記録する（編集自体は適用済み）。"""
+        after = self.captureState()
+        if before == after:
+            return False
+        action = ChartStateAction(
+            type="chart_state",
+            data=None,
+            before=self._stateDiff(before, after),
+            after=self._stateDiff(after, before),
+        )
+        if self._editGroupDepth > 0:
+            if self._groupActions is None:
+                self._groupActions = []
+            self._groupActions.append(action)
+        else:
+            self._commitHistory(
+                [action],
+                list(before.selection),
+                list(after.selection),
+            )
+        return True
+
+    def _commitHistory(
+        self, actions: list[Action], before: list[int], after: list[int]
+    ):
+        # Undo後に新しい操作をした場合はRedo側を破棄する（分岐）
+        if self.historyCursor < len(self.history):
+            del self.history[self.historyCursor :]
+        self.history.append(
+            HistoryEntry(
+                actions=list(actions),
+                selectionBefore=list(before),
+                selectionAfter=list(after),
+            )
+        )
+        self.historyCursor = len(self.history)
+
+    def beginEdit(self):
+        """複数のpushActionを1回のUndo/Redoにまとめる。"""
+        if self._editGroupDepth == 0:
+            self._groupActions = []
+            self._groupSelectionBefore = self._selectionIds()
+        self._editGroupDepth += 1
+
+    def endEdit(self):
+        """beginEditで開始した操作群を履歴へ確定する。"""
+        if self._editGroupDepth <= 0:
+            return
+        self._editGroupDepth -= 1
+        if self._editGroupDepth > 0:
+            return
+
+        actions = self._groupActions or []
+        before = self._groupSelectionBefore or []
+        self._groupActions = None
+        self._groupSelectionBefore = None
+        if actions:
+            self._commitHistory(
+                actions, before, self._selectionIds()
+            )
+
+    @contextmanager
+    def editGroup(self) -> Iterator[None]:
+        self.beginEdit()
+        try:
+            yield
+        finally:
+            self.endEdit()
+
     def pushAction(self, action: Action):
-        self.actions.append(action)
-        self.actionsRev.clear()
+        before = self._selectionIds()
         self.processActions(action, True)
+        if self._editGroupDepth > 0:
+            if self._groupActions is None:
+                self._groupActions = []
+            self._groupActions.append(action)
+        else:
+            self._commitHistory(
+                [action], before, self._selectionIds()
+            )
+
+    def canUndo(self) -> bool:
+        return self.historyCursor > 0
+
+    def canRedo(self) -> bool:
+        return self.historyCursor < len(self.history)
+
+    def _restoreSelection(self, ids: list[int]):
+        notesById = {note.id: note for note in self.chart.notes}
+        self.selectedNotes = [
+            notesById[noteId] for noteId in ids if noteId in notesById
+        ]
+        if not any(self.skyNoteOf(note) is not None for note in self.selectedNotes):
+            self.selectedKnotIndex = None
+
+    def undo(self) -> bool:
+        if self._editGroupDepth > 0 or not self.canUndo():
+            return False
+        self.historyCursor -= 1
+        entry = self.history[self.historyCursor]
+        # 操作群は逆順に戻す
+        for action in reversed(entry.actions):
+            self.processActions(action, False)
+        self._restoreSelection(entry.selectionBefore)
+        return True
+
+    def redo(self) -> bool:
+        if self._editGroupDepth > 0 or not self.canRedo():
+            return False
+        entry = self.history[self.historyCursor]
+        for action in entry.actions:
+            self.processActions(action, True)
+        self.historyCursor += 1
+        self._restoreSelection(entry.selectionAfter)
+        return True
 
     def loadChart(self, chart: Chart):
         """譜面を読み込み、履歴と選択をリセット"""
@@ -465,24 +737,21 @@ class EditingChart:
         normalizeLongNotes(chart)
         self.chart = chart
         self.selectedNotes = []
-        self.actions.clear()
-        self.actionsRev.clear()
+        self.history.clear()
+        self.historyCursor = 0
+        self._editGroupDepth = 0
+        self._groupActions = None
+        self._groupSelectionBefore = None
         self.selectedKnotIndex = None
         self.activeLayerId = chart.layers[0].id if chart.layers else 0
         self.nextLayerId = max((layer.id for layer in chart.layers), default=-1) + 1
         self.nextNoteId = max((note.id for note in chart.notes), default=-1) + 1
 
-    def undo(self):
-        action = self.actions.pop()
-        self.actionsRev.insert(0, action)
-        self.processActions(action)
-
-    def redo(self):
-        action = self.actionsRev.pop(0)
-        self.actions.insert(0, action)
-        self.processActions(action, True)
-
     def processActions(self, action: Action, redo: bool = False) -> bool:
+        if isinstance(action, ChartStateAction):
+            state = action.after if redo else action.before
+            self._applyState(state)
+            return True
         if isinstance(action, NoteAction):
             # スカイノーツのSkyNoteもノーツと同じタイミングで追加/削除する
             skyNote = action.skyNote
@@ -514,6 +783,44 @@ class EditingChart:
                     self.chart.notes.append(action.data)
                     addSkyNote()
 
+            self.chart.notes.sort(key=lambda n: n.beat)
+            return True
+        if isinstance(action, LongNotePlaceAction):
+            stepIds = {note.id for note in action.notes}
+            if redo:
+                if all(ln.id != action.data.id for ln in self.chart.longNotes):
+                    self.chart.longNotes.append(action.data)
+                for note in action.notes:
+                    if all(n.id != note.id for n in self.chart.notes):
+                        self.chart.notes.append(note)
+                if action.skyNote is not None and all(
+                    s.id != action.skyNote.id for s in self.chart.skyNotes
+                ):
+                    self.chart.skyNotes.append(action.skyNote)
+            else:
+                self.chart.longNotes[:] = [
+                    ln for ln in self.chart.longNotes if ln.id != action.data.id
+                ]
+                self.chart.notes[:] = [
+                    n for n in self.chart.notes if n.id not in stepIds
+                ]
+                if action.skyNote is not None:
+                    self.chart.skyNotes[:] = [
+                        s for s in self.chart.skyNotes
+                        if s.id != action.skyNote.id
+                    ]
+            self.chart.notes.sort(key=lambda n: n.beat)
+            return True
+        if isinstance(action, LongNoteConnectorAction):
+            if redo:
+                if all(n.id != action.note.id for n in self.chart.notes):
+                    self.chart.notes.append(action.note)
+                action.data.steps[:] = list(action.stepsAfter)
+            else:
+                self.chart.notes[:] = [
+                    n for n in self.chart.notes if n.id != action.note.id
+                ]
+                action.data.steps[:] = list(action.stepsBefore)
             self.chart.notes.sort(key=lambda n: n.beat)
             return True
         if isinstance(action, LongNoteAction):
@@ -633,3 +940,64 @@ class EditingChart:
                     note.skyNote = 0
             return True
         return False
+
+    def _applyState(self, state: ChartStateDiff):
+        """スナップショットの差分を譜面へ適用する。"""
+        notesById = {note.id: note for note in self.chart.notes}
+        for noteId, values in state.notes.items():
+            note = notesById.get(noteId)
+            if note is None:
+                continue
+            (
+                note.beat,
+                note.lane,
+                note.width,
+                note.curveType,
+                note.flickType,
+                note.flag,
+                note.layer,
+                note.skyNote,
+                note.longNoteStep,
+            ) = values
+        self.chart.notes.sort(key=lambda note: note.beat)
+
+        for longNote in self.chart.longNotes:
+            saved = state.longNotes.get(longNote.id)
+            if saved is not None:
+                longNote.skyNote, steps = saved
+                longNote.steps[:] = list(steps)
+
+        for skyNote in self.chart.skyNotes:
+            saved = state.skyNotes.get(skyNote.id)
+            if saved is not None:
+                skyNote.floatings[:] = [
+                    SkyNoteFloating(
+                        beat=beat,
+                        lane=lane,
+                        positionY=positionY,
+                        laneCurveType=laneCurve,
+                        positionYCurveType=positionCurve,
+                    )
+                    for (
+                        beat,
+                        lane,
+                        positionY,
+                        laneCurve,
+                        positionCurve,
+                    ) in saved
+                ]
+
+        if state.chartMeta is not None:
+            (
+                chartId,
+                difficultyType,
+                major,
+                minor,
+                offset,
+                laneExtension,
+            ) = state.chartMeta
+            self.chart.id = chartId
+            self.chart.difficultyType = difficultyType
+            self.chart.difficulty = FixedInteger(major=major, minor=minor)
+            self.chart.offset = offset
+            self.chart.laneExtension = int(laneExtension)

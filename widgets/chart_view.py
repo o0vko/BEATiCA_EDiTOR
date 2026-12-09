@@ -50,6 +50,8 @@ from objects.edit import (
     EditingChart,
     EditMode,
     LongNoteAction,
+    LongNoteConnectorAction,
+    LongNotePlaceAction,
     NoteAction,
     SkyNoteAction,
 )
@@ -83,6 +85,10 @@ class ChartViewWidget(QWidget):
     pasteModeChanged = Signal(bool)
     # 再生位置が1フレーム進んだ（正面図などを同じ位相で再描画する）
     playbackAdvanced = Signal()
+    # 譜面内容が変更された（統計などの表示更新用）
+    chartEdited = Signal()
+    # Undo/Redoで譜面が復元された（詳細パネル全体の再表示用）
+    historyChanged = Signal()
 
     def __init__(
         self,
@@ -222,6 +228,10 @@ class ChartViewWidget(QWidget):
         self.dragMoved: bool = False
         self.pressNoteId: int | None = None
         self.pressConvertFlick: bool = False
+        # 直接編集（ドラッグ/リサイズ/knot移動）のUndo用スナップショット
+        self._dragStartState = None
+        self._resizeStartState = None
+        self._knotDragStartState = None
 
         # リサイズ用
         self.resizingNoteId: int | None = None
@@ -246,6 +256,12 @@ class ChartViewWidget(QWidget):
         self.skyNotePixMap = QPixmap(Const.assetPath("images", "sky_note.png"))
         self.skyTraceNotePixMap = QPixmap(
             Const.assetPath("images", "sky_trace_note.png")
+        )
+        self.skyFlickNotePixMap = QPixmap(
+            Const.assetPath("images", "sky_flick_note.png")
+        )
+        self.skyFlickTraceNotePixMap = QPixmap(
+            Const.assetPath("images", "sky_flick_trace_note.png")
         )
 
         # 表示倍率（縦方向のズーム）とスナップ（1拍あたりの分割数）
@@ -1077,6 +1093,7 @@ class ChartViewWidget(QWidget):
         self.update()
         # 停止中でも編集結果が正面図などへ反映されるよう再描画を促す
         self.playbackAdvanced.emit()
+        self.chartEdited.emit()
 
     def onPlaybackStateChanged(self, state):
         # 音源の再生状態変化で位置はリセットしない（位置は音源側が保持）
@@ -1161,6 +1178,14 @@ class ChartViewWidget(QWidget):
         self.update()
         # 停止中でもシークに合わせて正面図などを更新する
         self.playbackAdvanced.emit()
+
+    def seekToYPoint(self, y: float):
+        """キャンバス上のY座標へシークする（MMW4CC/MMW4UCのクリックシーク相当）"""
+        time = self.getTimeFromYPoint(y)
+        end = max(self.getTimelineEnd(), self.getMinTimelineDuration())
+        if end > 0:
+            time = min(time, end)
+        self.seekTo(max(0.0, time))
 
     def seekToChartStart(self):
         """譜面の先頭（1小節の1拍目のスナップ位置）へ移動してスクロールも合わせる。
@@ -1456,10 +1481,20 @@ class ChartViewWidget(QWidget):
         modifiers = event.modifiers()
         noSnap = self.forceNoSnap or bool(modifiers & Qt.KeyboardModifier.ShiftModifier)
 
+        # MMW4CC/MMW4UC と同じく、選択モードの左クリックで即座にシークする
+        # （ノーツやknotの上でもクリック位置へ移動する）。
+        # タッチ操作はスクロール判定と両立させるため、離した時にシークする。
+        if (
+            self.editing.editMode == EditMode.SELECT
+            and not self.touchScrollEnabled
+        ):
+            self.seekToYPoint(event.pos().y())
+
         # knotハンドルのクリック判定（SELECTモードのみ）
         if self.editing.editMode == EditMode.SELECT:
             for idx, rect in self.knotRects:
                 if rect.contains(event.pos()):
+                    self._knotDragStartState = self.editing.captureState()
                     self.draggingKnotIndex = idx
                     self.editing.selectedKnotIndex = idx
                     self.skyKnotsChanged.emit()
@@ -1564,7 +1599,7 @@ class ChartViewWidget(QWidget):
             # 空白タップ: 選択解除＋シーク
             self.editing.selectedNotes.clear()
             self.noteSelectionChanged.emit()
-            self.seekTo(self.getTimeFromYPoint(pos.y()))
+            self.seekToYPoint(pos.y())
             self.update()
         elif mode == EditMode.TAP_NOTE:
             self.placeNoteWithResize(pos, NoteFlag.none, FlickType.none, noSnap)
@@ -1694,7 +1729,7 @@ class ChartViewWidget(QWidget):
         beat = beat if noSnap else self.snapBeat(beat)
 
         newId = self.editing.nextNoteId
-        self.editing.pushAction(
+        self._pushAction(
             NoteAction(
                 type="note_place",
                 data=Note(
@@ -1746,20 +1781,21 @@ class ChartViewWidget(QWidget):
             skyNote=newId,  # ノーツidとスカイノーツidを一致させる
         )
 
-        self.editing.pushAction(
+        self._pushAction(
             NoteAction(type="note_place", data=note, skyNote=skyNote)
         )
         self.editing.nextNoteId += 1
         self.update()
 
     def _buildSkyNote(self, note: Note) -> SkyNote:
-        """ノーツ用のSkyNoteを作成（初期knotはノーツ群の中央）
+        """ノーツ用のSkyNoteを作成（初期knotはアンカーノーツの始点位置）
 
         スカイノーツは常にアンカーノーツ（通常ノーツは自身、ロングノーツは
-        始点）のidで識別する。
+        始点）のidで識別する。knotは1つでもよいので、初期位置は始点に置く。
         """
-        anchorBeat, anchorLane = self._skyAnchor(note)
         anchor = self._skyAnchorNote(note)
+        anchorBeat = anchor.beat
+        anchorLane = anchor.lane + anchor.width / 2
 
         return SkyNote(
             id=anchor.id,
@@ -1871,47 +1907,55 @@ class ChartViewWidget(QWidget):
 
     def attachSkyNoteToSelection(self):
         """選択ノーツにスカイノーツを付ける（通常/ロングで同じ規則）"""
-        for note in list(self.editing.selectedNotes):
-            # ロングノーツは始点だけがスカイノーツを持てる
-            longNote = self._longNoteOf(note)
-            if (
-                longNote is not None
-                and longNote.steps
-                and note.id != longNote.steps[0]
-            ):
-                continue
-            # ロングノーツは本体にスカイノーツが付くため、note.skyNote ではなく
-            # 所属ロングノーツの状態で判定する
-            if self._isSkyNote(note):
-                continue
-            skyNote = self._buildSkyNote(note)
-            self.editing.pushAction(
-                SkyNoteAction(
-                    type="sky_place", data=skyNote, note=note, longNote=longNote
+        with self.editing.editGroup():
+            for note in list(self.editing.selectedNotes):
+                # ロングノーツは始点だけがスカイノーツを持てる
+                longNote = self._longNoteOf(note)
+                if (
+                    longNote is not None
+                    and longNote.steps
+                    and note.id != longNote.steps[0]
+                ):
+                    continue
+                # ロングノーツは本体にスカイノーツが付くため、note.skyNote ではなく
+                # 所属ロングノーツの状態で判定する
+                if self._isSkyNote(note):
+                    continue
+                skyNote = self._buildSkyNote(note)
+                self._pushAction(
+                    SkyNoteAction(
+                        type="sky_place",
+                        data=skyNote,
+                        note=note,
+                        longNote=longNote,
+                    )
                 )
-            )
         self.noteSelectionChanged.emit()
         self.skyKnotsChanged.emit()
         self.update()
 
     def detachSkyNoteFromSelection(self):
         """選択ノーツからスカイノーツを外す（通常/ロングで同じ規則）"""
-        for note in list(self.editing.selectedNotes):
-            # ロングノーツのスカイノーツは始点にのみ紐づく。終点・中継点を
-            # 選んだときに外すと、ロングノーツ本体のスカイまで消えてしまう。
-            longNote = self._longNoteOf(note)
-            if longNote is not None and longNote.steps and (
-                note.id != longNote.steps[0]
-            ):
-                continue
-            skyNote = self.editing.skyNoteOf(note)
-            if skyNote is None:
-                continue
-            self.editing.pushAction(
-                SkyNoteAction(
-                    type="sky_remove", data=skyNote, note=note, longNote=longNote
+        with self.editing.editGroup():
+            for note in list(self.editing.selectedNotes):
+                # ロングノーツのスカイノーツは始点にのみ紐づく。終点・中継点を
+                # 選んだときに外すと、ロングノーツ本体のスカイまで消えてしまう。
+                longNote = self._longNoteOf(note)
+                if longNote is not None and longNote.steps and (
+                    note.id != longNote.steps[0]
+                ):
+                    continue
+                skyNote = self.editing.skyNoteOf(note)
+                if skyNote is None:
+                    continue
+                self._pushAction(
+                    SkyNoteAction(
+                        type="sky_remove",
+                        data=skyNote,
+                        note=note,
+                        longNote=longNote,
+                    )
                 )
-            )
         self.noteSelectionChanged.emit()
         self.skyKnotsChanged.emit()
         self.update()
@@ -2005,7 +2049,9 @@ class ChartViewWidget(QWidget):
             beat = self.snapBeat(anchorBeat)
             beat = min(beat, backBeat)
 
-        lane = max(self._minLane(), min(self._maxLane(), anchorLane))
+        # knot の lane はレーン境界の座標（0..LANE_COUNT）なので、
+        # 一番右の境界線（_maxLane()+1）まで置ける。
+        lane = max(self._minLane(), min(self._maxLane() + 1, anchorLane))
         skyNote.floatings.append(SkyNoteFloating(beat=beat, lane=lane, positionY=0.0))
         skyNote.floatings.sort(key=lambda f: f.beat)
         self.editing.selectedKnotIndex = next(
@@ -2112,6 +2158,38 @@ class ChartViewWidget(QWidget):
         self.skyKnotsChanged.emit()
         self.update()
 
+    def setSkyKnotPosition(
+        self, index: int, beat: float, lane: float, positionY: float
+    ):
+        """選択スカイノーツのknotのbeat/lane/Yを数値入力から更新する。"""
+        note, skyNote = self.editing.selectedSkyNote()
+        if note is None or skyNote is None or not (
+            0 <= index < len(skyNote.floatings)
+        ):
+            return
+
+        floating = skyNote.floatings[index]
+        # knotは本体最後端より後ろには置けない
+        floating.beat = min(beat, self._skyBodyBackBeat(note))
+        # knotのlaneはレーン境界の座標なので右端の線（+1）まで置ける
+        floating.lane = max(
+            self._minLane(), min(self._maxLane() + 1, lane)
+        )
+        floating.positionY = max(
+            Const.POSITION_Y_VIEW_MIN,
+            min(Const.POSITION_Y_VIEW_MAX, positionY),
+        )
+
+        # beat順を保ち、選択indexを同じknotに追従させる
+        skyNote.floatings.sort(key=lambda f: f.beat)
+        self.editing.selectedKnotIndex = next(
+            (i for i, f in enumerate(skyNote.floatings) if f is floating),
+            index,
+        )
+        self.skyKnotsChanged.emit()
+        self.playbackAdvanced.emit()
+        self.update()
+
     def drawRubber(self, painter: QPainter):
         if self.rubberRect is None:
             return
@@ -2121,19 +2199,56 @@ class ChartViewWidget(QWidget):
         painter.drawRect(self.rubberRect)
         painter.restore()
 
+    @staticmethod
+    def _longNoteCurveAt(steps: list[Note], beat: float) -> CurveType:
+        """ロングノーツの指定拍が属する区間のcurveTypeを返す。"""
+        for start, end in itertools.pairwise(steps):
+            if start.beat <= beat <= end.beat:
+                return start.curveType
+        return (
+            steps[0].curveType
+            if beat < steps[0].beat
+            else steps[-1].curveType
+        )
+
+    def _skyCurveResolver(self, note: Note) -> CurveType | Callable:
+        """スカイの「自動」曲線のフォールバックを返す。
+
+        ロングノーツなら区間ごとのcurveType、通常ノーツならノーツ自身の
+        curveTypeを使う。
+        """
+        longNote = self._longNoteContaining(note)
+        if longNote is not None and len(longNote.steps) >= 2:
+            notesById = {n.id: n for n in self.editing.chart.notes}
+            steps = [
+                notesById[stepId]
+                for stepId in longNote.steps
+                if stepId in notesById
+            ]
+            steps.sort(key=lambda n: n.beat)
+            if len(steps) >= 2:
+                return lambda beat: self._longNoteCurveAt(steps, beat)
+        return note.curveType
+
     def drawSkyCurve(self, painter: QPainter):
         """選択スカイノーツの lane カーブを曲線として描画（拍→lane）"""
-        _note, skyNote = self.editing.selectedSkyNote()
+        note, skyNote = self.editing.selectedSkyNote()
         if skyNote is None or len(skyNote.floatings) < 2:
             return
 
+        curveAt = self._skyCurveResolver(note)
         ordered = sorted(skyNote.floatings, key=lambda f: f.beat)
         path = QPainterPath()
         first = True
         for a, b in itertools.pairwise(ordered):
             if b.beat == a.beat:
                 continue
-            easeFunc = self._getEaseFunction(a.laneCurveType or CurveType.linear)
+            segmentCurve = a.laneCurveType
+            if segmentCurve is None:
+                segmentCurve = (
+                    curveAt(a.beat) if callable(curveAt) else curveAt
+                )
+            easeFunc = self._getEaseFunction(segmentCurve)
             # セグメントを分割して曲線を近似（拍方向は等間隔）
             steps = 24
             for i in range(steps + 1):
@@ -2164,6 +2279,8 @@ class ChartViewWidget(QWidget):
         if skyNote is None or note is None:
             return
         size = 8
+        # 当たり判定は見た目より大きくする（タッチではさらに広げる）
+        hitSize = 40 if self.touchScrollEnabled else 24
         # knot同士をbeat順で線で繋ぐ
         ordered = sorted(skyNote.floatings, key=lambda f: f.beat)
         if len(ordered) >= 2:
@@ -2184,7 +2301,13 @@ class ChartViewWidget(QWidget):
             x = round(self.getXPointFromLane(f.lane))
             y = round(self.getYPointFromBeat(f.beat))
             rect = QRect(x - size // 2, y - size // 2, size, size)
-            self.knotRects.append((i, rect))
+            hitRect = QRect(
+                x - hitSize // 2,
+                y - hitSize // 2,
+                hitSize,
+                hitSize,
+            )
+            self.knotRects.append((i, hitRect))
             painter.setPen(QPen(QColor("#0ff"), 1))
             painter.setBrush(QColor(0, 255, 255, 120))
             painter.drawRect(rect)
@@ -2195,6 +2318,9 @@ class ChartViewWidget(QWidget):
         note = next((n for n in self.editing.chart.notes if n.id == noteId), None)
         if note is None:
             return
+
+        # ドラッグ開始前の状態を保存（リリース時に履歴へ記録）
+        self._dragStartState = self.editing.captureState()
 
         # 現在選択中のノーツをドラッグ対象にする（クリックしたノーツが選択に含まれている前提）
         self.draggingNoteIds = {n.id for n in self.editing.selectedNotes}
@@ -2208,6 +2334,9 @@ class ChartViewWidget(QWidget):
         note = next((n for n in self.editing.chart.notes if n.id == noteId), None)
         if note is None:
             return
+
+        # リサイズ開始前の状態を保存（リリース時に履歴へ記録）
+        self._resizeStartState = self.editing.captureState()
 
         self.resizingNoteId = noteId
         self.resizeEdge = edge  # 'left' or 'right'
@@ -2283,15 +2412,25 @@ class ChartViewWidget(QWidget):
                 knot.beat = min(knot.beat, backBeat)
                 rawLane = self.getLaneFromXPoint(event.pos().x())
                 lane = rawLane if noSnap else self.snapLane(rawLane)
-                knot.lane = max(self._minLane(), min(self._maxLane(), lane))
+                # knot の lane はレーン境界の座標なので、一番右の線
+                # （_maxLane()+1）まで置ける。
+                knot.lane = max(
+                    self._minLane(), min(self._maxLane() + 1, lane)
+                )
                 self.skyKnotsChanged.emit()
                 self.update()
                 return
 
         # ドラッグ選択（ラバーバンド）
         if self.rubberStart is not None:
+            # クリック時のわずかなブレでラバーバンド扱いにならないよう、
+            # 少し動いてから選択を開始する（MMWのドラッグ閾値相当）。
+            if (
+                event.pos() - self.rubberStart
+            ).manhattanLength() <= 4:
+                return
             self.rubberRect = QRect(self.rubberStart, event.pos()).normalized()
-            # 自動パハン用にビューポート座標を保存（スクロールで不変の基準）
+            # 自動パハン用にビューポート座標を保存（スクロールで不変な基準）
             bar = self.scrollArea.verticalScrollBar()
             self.autoPanViewportPos = QPoint(
                 event.pos().x(), event.pos().y() - bar.value()
@@ -2309,6 +2448,7 @@ class ChartViewWidget(QWidget):
                 None,
             )
             if note is None:
+                self._resizeStartState = None
                 self.cancelResize()
                 return
 
@@ -2600,13 +2740,15 @@ class ChartViewWidget(QWidget):
                     pending(event.pos())
                     # タップ配置で開始したリサイズ状態は解除しておく
                     if self.resizingNoteId is not None:
+                        self._recordDirectEdit(self._resizeStartState)
+                        self._resizeStartState = None
                         self.cancelResize()
                 self.update()
                 return
             if self.rubberStart is not None:
                 # ドラッグ選択の確定（動いていなければシーク）
                 if self.rubberRect is None:
-                    self.seekTo(self.getTimeFromYPoint(event.pos().y()))
+                    self.seekToYPoint(event.pos().y())
                 else:
                     rect = self.rubberRect
                     rectById = dict(self._noteRectsIter())
@@ -2623,10 +2765,15 @@ class ChartViewWidget(QWidget):
                 self.update()
                 return
             if self.draggingKnotIndex is not None:
+                self._recordDirectEdit(self._knotDragStartState)
+                self._knotDragStartState = None
                 self.draggingKnotIndex = None
+                self.skyKnotsChanged.emit()
                 self.update()
                 return
             if self.resizingNoteId is not None:
+                self._recordDirectEdit(self._resizeStartState)
+                self._resizeStartState = None
                 self.cancelResize()
             elif self.draggingNoteIds:
                 # ドラッグ無しでトレースノーツをクリック → トレースフリック化
@@ -2649,6 +2796,8 @@ class ChartViewWidget(QWidget):
                 if self.dragMoved:
                     self._correctLongNoteStepsAfterDrag()
                     self._clampSkyKnotsAfterDrag()
+                self._recordDirectEdit(self._dragStartState)
+                self._dragStartState = None
                 self.draggingNoteIds.clear()
                 self.dragStartPos = None
                 self.dragStartBeats.clear()
@@ -2692,7 +2841,9 @@ class ChartViewWidget(QWidget):
             if hitRect.contains(pos):
                 note = next((n for n in self.editing.chart.notes if n.id == id), None)
                 if note:
-                    self._removeNote(note)
+                    with self.editing.editGroup():
+                        self._removeNote(note)
+                    self.onChartChanged()
                 return
 
     # --- 編集操作（メニュー/コンテキストメニュー共用） ---
@@ -2713,7 +2864,7 @@ class ChartViewWidget(QWidget):
                 if step is not None
             ]
             skyNote = self.editing.longNoteSkyNote(longNote)
-            self.editing.pushAction(
+            self._pushAction(
                 LongNoteAction(
                     type="long_note_remove",
                     data=longNote,
@@ -2727,22 +2878,23 @@ class ChartViewWidget(QWidget):
             (s for s in self.editing.chart.skyNotes if s.id == note.id), None
         )
         if skyNote is not None:
-            self.editing.pushAction(
+            self._pushAction(
                 SkyNoteAction(type="sky_remove", data=skyNote, note=note)
             )
-        self.editing.pushAction(NoteAction(type="note_remove", data=note))
+        self._pushAction(NoteAction(type="note_remove", data=note))
 
     def deleteSelectedNotes(self):
         removedLongNotes = set()
-        for note in list(self.editing.selectedNotes):
-            longNote = self._longNoteContaining(note)
-            if longNote is not None:
-                # 同じロングノーツの重複選択では一度だけ削除する
-                if longNote.id in removedLongNotes:
-                    continue
-                removedLongNotes.add(longNote.id)
-            self._removeNote(note)
-        self.editing.selectedNotes.clear()
+        with self.editing.editGroup():
+            for note in list(self.editing.selectedNotes):
+                longNote = self._longNoteContaining(note)
+                if longNote is not None:
+                    # 同じロングノーツの重複選択では一度だけ削除する
+                    if longNote.id in removedLongNotes:
+                        continue
+                    removedLongNotes.add(longNote.id)
+                self._removeNote(note)
+            self.editing.selectedNotes.clear()
         self.noteSelectionChanged.emit()
         self.onChartChanged()
 
@@ -2767,12 +2919,12 @@ class ChartViewWidget(QWidget):
         if not self._canSplitSelection():
             return
         note = self.editing.selectedNotes[0]
-        newNotes = self.editing.splitLongNoteAt(note)
-        if not newNotes:
-            return
-
-        # 選択は新設した2ノーツへ（MMW準拠）
-        self.editing.selectedNotes = newNotes
+        with self.editing.editGroup():
+            newNotes = self.editing.splitLongNoteAt(note)
+            if not newNotes:
+                return
+            # 選択は新設した2ノーツへ（MMW準拠）
+            self.editing.selectedNotes = newNotes
         self.noteSelectionChanged.emit()
         self.onChartChanged()
 
@@ -2792,12 +2944,12 @@ class ChartViewWidget(QWidget):
         if not self._canConnectSelection():
             return
         note1, note2 = self.editing.selectedNotes
-        newNotes = self.editing.connectLongNotes(note1, note2)
-        if not newNotes:
-            return
-
-        # 選択は新設した2ノーツへ（MMW準拠）
-        self.editing.selectedNotes = newNotes
+        with self.editing.editGroup():
+            newNotes = self.editing.connectLongNotes(note1, note2)
+            if not newNotes:
+                return
+            # 選択は新設した2ノーツへ（MMW準拠）
+            self.editing.selectedNotes = newNotes
         self.noteSelectionChanged.emit()
         self.onChartChanged()
 
@@ -2829,6 +2981,13 @@ class ChartViewWidget(QWidget):
         self.onChartChanged()
 
     def copySelectedNotes(self):
+        # ロングノーツのステップは flag が trace/hidden の場合もあるため、
+        # steps 所属で除外する。
+        longNoteIds = {
+            stepId
+            for longNote in self.editing.chart.longNotes
+            for stepId in longNote.steps
+        }
         self.clipboard = [
             {
                 "beat": n.beat,
@@ -2840,7 +2999,7 @@ class ChartViewWidget(QWidget):
                 "layer": n.layer,
             }
             for n in self.editing.selectedNotes
-            if n.flag != NoteFlag.longNote
+            if n.id not in longNoteIds
         ]
         self.clipboardChanged.emit()
 
@@ -2897,28 +3056,31 @@ class ChartViewWidget(QWidget):
         if not self.pasteData:
             return
         newIds = []
-        for item in self.pasteData:
-            newId = self.editing.nextNoteId
-            self.editing.nextNoteId += 1
-            lane = item["lane"] + self.pasteOffsetLane
-            maxLane = Const.LANE_COUNT + self._laneExtension() - max(1, item["width"])
-            lane = max(0, min(maxLane, lane))
-            note = Note(
-                id=newId,
-                beat=item["beat"] + self.pasteOffsetBeat,
-                lane=lane,
-                width=item["width"],
-                curveType=item["curveType"],
-                flickType=item["flickType"],
-                flag=item["flag"],
-                layer=self.editing.activeLayerId,
-                skyNote=0,
-            )
-            self.editing.pushAction(NoteAction(type="note_place", data=note))
-            newIds.append(newId)
-        self.editing.selectedNotes = [
-            n for n in self.editing.chart.notes if n.id in newIds
-        ]
+        with self.editing.editGroup():
+            for item in self.pasteData:
+                newId = self.editing.nextNoteId
+                self.editing.nextNoteId += 1
+                lane = item["lane"] + self.pasteOffsetLane
+                maxLane = Const.LANE_COUNT + self._laneExtension() - max(
+                    1, item["width"]
+                )
+                lane = max(0, min(maxLane, lane))
+                note = Note(
+                    id=newId,
+                    beat=item["beat"] + self.pasteOffsetBeat,
+                    lane=lane,
+                    width=item["width"],
+                    curveType=item["curveType"],
+                    flickType=item["flickType"],
+                    flag=item["flag"],
+                    layer=self.editing.activeLayerId,
+                    skyNote=0,
+                )
+                self._pushAction(NoteAction(type="note_place", data=note))
+                newIds.append(newId)
+            self.editing.selectedNotes = [
+                n for n in self.editing.chart.notes if n.id in newIds
+            ]
         self.pasteData = None
         self.pasteDragging = False
         self.noteSelectionChanged.emit()
@@ -2940,8 +3102,13 @@ class ChartViewWidget(QWidget):
 
         enum は JSON 保存のため名前文字列へ変換する（apply 時に復元）。
         """
+        longNoteIds = {
+            stepId
+            for longNote in self.editing.chart.longNotes
+            for stepId in longNote.steps
+        }
         selected = [
-            n for n in self.editing.selectedNotes if n.flag != NoteFlag.longNote
+            n for n in self.editing.selectedNotes if n.id not in longNoteIds
         ]
         if not selected:
             return []
@@ -2976,20 +3143,40 @@ class ChartViewWidget(QWidget):
         ]
         self._beginPaste(restored)
 
+    def _pushAction(self, action):
+        self.editing.pushAction(action)
+        # 履歴が変わったことをUIへ通知（Undo/Redoボタンの有効化など）
+        self.chartEdited.emit()
+
+    def _recordDirectEdit(self, before):
+        """ドラッグ等、すでに適用済みの直接編集を履歴へ記録する。"""
+        if before is None:
+            return
+        if self.editing.recordStateChange(before):
+            self.chartEdited.emit()
+            self.noteSelectionChanged.emit()
+            self.update()
+
     def undo(self):
-        self.editing.undo()
-        self._afterHistoryChange()
+        if self.editing.undo():
+            self._afterHistoryChange()
 
     def redo(self):
-        self.editing.redo()
-        self._afterHistoryChange()
+        if self.editing.redo():
+            self._afterHistoryChange()
 
     def _afterHistoryChange(self):
+        # undo/redoで復元された選択をID基準で有効なノーツに揃える
+        notesById = {n.id: n for n in self.editing.chart.notes}
         self.editing.selectedNotes = [
-            n for n in self.editing.selectedNotes if n in self.editing.chart.notes
+            notesById[n.id]
+            for n in self.editing.selectedNotes
+            if n.id in notesById
         ]
         self.noteSelectionChanged.emit()
+        self.skyKnotsChanged.emit()
         self.onChartChanged()
+        self.historyChanged.emit()
 
     def deleteEventAt(self, pos: QPoint):
         """イベント（小節線・BPM/拍子/速度変更）を削除（beat0は不可）"""
@@ -3028,8 +3215,10 @@ class ChartViewWidget(QWidget):
         # 右クリック位置に選択できるノーツがあれば選択してから開く
         self.selectNoteAt(localPos)
         menu = QMenu(self)
-        menu.addAction("元に戻す", self.undo)
-        menu.addAction("やり直し", self.redo)
+        undoAction = menu.addAction("元に戻す", self.undo)
+        undoAction.setEnabled(self.editing.canUndo())
+        redoAction = menu.addAction("やり直し", self.redo)
+        redoAction.setEnabled(self.editing.canRedo())
         menu.addSeparator()
 
         hasSelection = bool(self.editing.selectedNotes)
@@ -3157,7 +3346,6 @@ class ChartViewWidget(QWidget):
             skyNote=0,
         )
         startId = self.editing.nextNoteId
-        self.editing.chart.notes.append(startNote)
         self.editing.nextNoteId += 1
 
         # 終了ノーツ作成
@@ -3173,7 +3361,6 @@ class ChartViewWidget(QWidget):
             skyNote=0,
         )
         endId = self.editing.nextNoteId
-        self.editing.chart.notes.append(endNote)
         self.editing.nextNoteId += 1
 
         # LongNote 作成（始点・終点のノーツIDのみ保持）
@@ -3182,10 +3369,15 @@ class ChartViewWidget(QWidget):
             skyNote=0,
             steps=[startId, endId],
         )
-        self.editing.chart.longNotes.append(longNote)
         self.editing.nextNoteId += 1
 
-        self.editing.chart.notes.sort(key=lambda n: n.beat)
+        self._pushAction(
+            LongNotePlaceAction(
+                type="long_note_place",
+                data=longNote,
+                notes=[startNote, endNote],
+            )
+        )
         self.update()
 
     def placeEvent(self, beat: float):
@@ -3335,11 +3527,10 @@ class ChartViewWidget(QWidget):
                 skyNote=0,
             )
             newNoteId = self.editing.nextNoteId
-            self.editing.chart.notes.append(newNote)
             self.editing.nextNoteId += 1
 
             # LongNote の steps に挿入（beat順でソート）
-            # beat順でソートし直す
+            stepsBefore = list(longNote.steps)
             allStepNotes = [
                 (n.beat, n.id)
                 for n in self.editing.chart.notes
@@ -3347,9 +3538,17 @@ class ChartViewWidget(QWidget):
             ]
             allStepNotes.append((insertBeat, newNoteId))
             allStepNotes.sort(key=lambda x: x[0])
-            longNote.steps = [note_id for _, note_id in allStepNotes]
+            stepsAfter = [note_id for _, note_id in allStepNotes]
 
-            self.editing.chart.notes.sort(key=lambda n: n.beat)
+            self._pushAction(
+                LongNoteConnectorAction(
+                    type="long_note_connector",
+                    data=longNote,
+                    note=newNote,
+                    stepsBefore=stepsBefore,
+                    stepsAfter=stepsAfter,
+                )
+            )
             self.update()
             break
 
@@ -3606,6 +3805,91 @@ class ChartViewWidget(QWidget):
 
         painter.restore()
 
+    def _skyPixmapForNote(
+        self, note: Note, fallback: QPixmap | None = None
+    ) -> QPixmap:
+        """スカイノーツの種類に応じたテクスチャを返す。
+
+        スカイノーツもフリック/トレースを色分けする。専用テクスチャが
+        無い場合は従来のスカイテクスチャへフォールバックする。
+        """
+        isTrace = note.flag == NoteFlag.trace
+        isFlick = note.flickType != FlickType.none
+
+        if isFlick:
+            pixmap = (
+                self.skyFlickTraceNotePixMap
+                if isTrace
+                else self.skyFlickNotePixMap
+            )
+            if pixmap.isNull():
+                pixmap = (
+                    self.skyTraceNotePixMap if isTrace else self.skyNotePixMap
+                )
+        elif isTrace:
+            pixmap = self.skyTraceNotePixMap
+            if pixmap.isNull():
+                pixmap = self.skyNotePixMap
+        else:
+            pixmap = self.skyNotePixMap
+
+        if pixmap.isNull():
+            return fallback if fallback is not None else self.tapNotePixMap
+        return pixmap
+
+    def _longEndpointPixmap(self, note: Note, isSkyLong: bool) -> QPixmap:
+        """ロングノーツ始点/終点のタイプとフリックに応じた絵を返す。
+
+        タイプ（normal/trace/hidden）は Note.flag で表し、フリック方向は
+        flickType で独立して持つ。hidden は呼び出し側で薄く描画する。
+        """
+        isTrace = note.flag == NoteFlag.trace
+        isHidden = note.flag == NoteFlag.hidden
+        hasFlick = (
+            not isHidden and note.flickType != FlickType.none
+        )
+
+        if isSkyLong:
+            if hasFlick:
+                pixmap = (
+                    self.skyFlickTraceNotePixMap
+                    if isTrace
+                    else self.skyFlickNotePixMap
+                )
+                fallback = (
+                    self.skyTraceNotePixMap
+                    if isTrace
+                    else self.skyNotePixMap
+                )
+            else:
+                pixmap = (
+                    self.skyTraceNotePixMap
+                    if isTrace
+                    else self.skyNotePixMap
+                )
+                fallback = self.longNotePixMap
+        else:
+            if hasFlick:
+                pixmap = (
+                    self.flickTraceNotePixMap
+                    if isTrace
+                    else self.flickNotePixMap
+                )
+                fallback = (
+                    self.traceNotePixMap
+                    if isTrace
+                    else self.longNotePixMap
+                )
+            else:
+                pixmap = (
+                    self.traceNotePixMap
+                    if isTrace
+                    else self.longNotePixMap
+                )
+                fallback = self.tapNotePixMap
+
+        return pixmap if not pixmap.isNull() else fallback
+
     def drawNotes(self, painter: QPainter):
         if self.tapNotePixMap.isNull():
             return
@@ -3672,7 +3956,12 @@ class ChartViewWidget(QWidget):
                 continue
             isSelected = note.id in selectedIds
             isSkyNote = note.id in skyNoteIds
-            isConnector = False
+            role = stepRoles.get(note.id)
+            isConnector = role == 2
+            isLongEndpoint = role == 1
+            hiddenEndpoint = (
+                isLongEndpoint and note.flag == NoteFlag.hidden
+            )
 
             # レイヤー別の表示制御
             isActiveLayer = note.layer == activeLayerId
@@ -3680,7 +3969,12 @@ class ChartViewWidget(QWidget):
                 continue
 
             match note.flag:
-                case NoteFlag.none | NoteFlag.trace | NoteFlag.longNote:
+                case (
+                    NoteFlag.none
+                    | NoteFlag.trace
+                    | NoteFlag.hidden
+                    | NoteFlag.longNote
+                ):
                     noteWidth = max(1, note.width) * laneWidth
                     rect = QRect(
                         round(origin + (note.lane + ext) * laneWidth),
@@ -3714,20 +4008,28 @@ class ChartViewWidget(QWidget):
                         painter.restore()
 
                     # 適切なピクセルマップを選択
-                    if isSkyNote:
-                        # スカイノーツはフリックも同じテクスチャ
-                        if note.flag == NoteFlag.trace:
-                            pixmap = (
-                                self.skyTraceNotePixMap
-                                if not self.skyTraceNotePixMap.isNull()
-                                else self.skyNotePixMap
+                    if isLongEndpoint:
+                        # ロングノーツ始点/終点は normal/trace/hidden と
+                        # フリック方向を組み合わせて描く
+                        pixmap = self._longEndpointPixmap(
+                            note, note.id in longSkyNoteIds
+                        )
+                    elif isConnector:
+                        pixmap = (
+                            self.longNoteConnectorPixMap
+                            if not self.longNoteConnectorPixMap.isNull()
+                            else self.longNotePixMap
+                        )
+                        # スカイノーツ付きロングノーツはスカイのテクスチャ
+                        if note.id in longSkyNoteIds:
+                            pixmap = self._skyPixmapForNote(
+                                note, fallback=pixmap
                             )
-                        else:
-                            pixmap = (
-                                self.skyNotePixMap
-                                if not self.skyNotePixMap.isNull()
-                                else self.tapNotePixMap
-                            )
+                    elif isSkyNote:
+                        # スカイノーツもタップ/トレース/フリックで色分けする
+                        pixmap = self._skyPixmapForNote(
+                            note, fallback=self.tapNotePixMap
+                        )
                     elif note.flickType != FlickType.none:
                         if note.flag == NoteFlag.trace:
                             pixmap = (
@@ -3745,46 +4047,8 @@ class ChartViewWidget(QWidget):
                         pixmap = self.tapNotePixMap
                     elif note.flag == NoteFlag.trace:
                         pixmap = self.traceNotePixMap
-                    else:  # NoteFlag.longNote
-                        # ロングノーツの始点・終点以外はコネクター用テクスチャを使用
-                        role = stepRoles.get(note.id)
-                        isLongNoteEndpoint = role == 1
-                        isConnector = role == 2
-                        if isConnector:
-                            pixmap = (
-                                self.longNoteConnectorPixMap
-                                if not self.longNoteConnectorPixMap.isNull()
-                                else self.longNotePixMap
-                            )
-                        else:
-                            pixmap = (
-                                self.longNotePixMap
-                                if not self.longNotePixMap.isNull()
-                                else self.tapNotePixMap
-                            )
-
-                        # スカイノーツ付きロングノーツはスカイのテクスチャ
-                        if note.id in longSkyNoteIds:
-                            fallback = pixmap
-                            if note.flag == NoteFlag.trace:
-                                pixmap = (
-                                    self.skyTraceNotePixMap
-                                    if not self.skyTraceNotePixMap.isNull()
-                                    else fallback
-                                )
-                            else:
-                                pixmap = (
-                                    self.skyNotePixMap
-                                    if not self.skyNotePixMap.isNull()
-                                    else fallback
-                                )
-                        # 始点/終点のトレースはトレーステクスチャ（台形は不変）
-                        elif (
-                            isLongNoteEndpoint
-                            and note.flag == NoteFlag.trace
-                            and not self.traceNotePixMap.isNull()
-                        ):
-                            pixmap = self.traceNotePixMap
+                    else:  # NoteFlag.longNote（ロングノーツに属さない孤立ノーツ）
+                        pixmap = self.longNotePixMap
 
                     if isConnector and note.longNoteStep == LongNoteStepType.hidden:
                         # 不可視: エディタでは薄く描画する（選択・編集できるように）
@@ -3816,14 +4080,25 @@ class ChartViewWidget(QWidget):
                             size,
                         )
                         painter.drawPixmap(target, self.longNoteConnectorPixMap)
+                    elif hiddenEndpoint:
+                        # 非表示の始点/終点: ゲームでは見えないが、エディタでは
+                        # 選択・編集できるよう薄く描く
+                        painter.save()
+                        painter.setOpacity(painter.opacity() * 0.25)
+                        painter.drawPixmap(rect, pixmap)
+                        painter.restore()
                     else:
                         painter.drawPixmap(
                             rect,
                             pixmap,
                         )
 
-                    # フリックノーツは方向矢印を重ねて描画（スカイノーツは除く）
-                    if note.flickType != FlickType.none and not isSkyNote:
+                    # フリックノーツは方向矢印を重ねて描画（スカイ含む）
+                    if (
+                        note.flickType != FlickType.none
+                        and not isConnector
+                        and not hiddenEndpoint
+                    ):
                         self.drawFlickArrow(painter, rect, note.flickType)
 
                     # デバッグ: 当たり判定を薄く表示
@@ -3957,15 +4232,12 @@ class ChartViewWidget(QWidget):
         outline = self._longNoteOutline(quads)
 
         # スカイノーツ付きロングノーツはスカイのテクスチャ
+        # （始点がフリック/トレースならその色分けを引き継ぐ）
         brushPixmap = self.longNotePixMap
         if self.editing.longNoteSkyNote(longNote) is not None:
-            if (
-                effNotes[0].flag == NoteFlag.trace
-                and not self.skyTraceNotePixMap.isNull()
-            ):
-                brushPixmap = self.skyTraceNotePixMap
-            elif not self.skyNotePixMap.isNull():
-                brushPixmap = self.skyNotePixMap
+            brushPixmap = self._skyPixmapForNote(
+                effNotes[0], fallback=self.longNotePixMap
+            )
 
         painter.save()
         painter.setRenderHint(QPainter.RenderHint.SmoothPixmapTransform)

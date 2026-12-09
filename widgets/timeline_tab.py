@@ -98,6 +98,9 @@ class TimelineTab(QWidget):
         self.detailsView.addKnotRequested.connect(self.canvas.addKnot)
         self.detailsView.removeKnotRequested.connect(self.canvas.removeSelectedKnot)
         self.detailsView.skyKnotCurveChanged.connect(self.canvas.setSkyKnotCurve)
+        self.detailsView.skyKnotPositionChanged.connect(
+            self.canvas.setSkyKnotPosition
+        )
         self.detailsView.otherLayerModeChanged.connect(self.canvas.setOtherLayerMode)
         self.detailsView.gotoMeasureRequested.connect(self.canvas.goToMeasure)
         self.detailsView.speedChanged.connect(self.canvas.setPlaybackSpeed)
@@ -111,6 +114,12 @@ class TimelineTab(QWidget):
         self.canvas.viewSettingsChanged.connect(self.detailsView.updateViewSettings)
         self.canvas.noteSelectionChanged.connect(self.detailsView.updateNoteInfo)
         self.canvas.skyKnotsChanged.connect(self.detailsView.refreshKnotList)
+        self.canvas.skyKnotsChanged.connect(self.frontView.update)
+        self.canvas.chartEdited.connect(self.detailsView.refreshStatistics)
+        self.canvas.historyChanged.connect(self.detailsView.updateNoteInfo)
+        self.canvas.historyChanged.connect(self.detailsView.refreshChartInfo)
+        self.canvas.historyChanged.connect(self.detailsView.refreshLayerList)
+        self.canvas.historyChanged.connect(self.detailsView.refreshStatistics)
 
         # 初期表示設定を詳細へ反映
         self.canvas.emitViewSettings()

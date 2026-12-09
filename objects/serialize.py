@@ -1,8 +1,11 @@
 """譜面の読み込み・保存を一箇所にまとめたモジュール（JSON形式）。"""
 
 import json
+import os
+import shutil
 import struct
-from pathlib import Path
+import zipfile
+from pathlib import Path, PurePosixPath
 
 from objects.chart import Chart, Difficulty, ensureLayers, normalizeLongNotes
 from objects.note import (
@@ -26,8 +29,25 @@ from objects.types import FixedInteger
 # 3: globalChanges セクションを廃止。イベントは各レイヤー(既定は Default=id0)
 #    の changes に保持。v2 以前は読み込み時に先頭レイヤーへ移行する。
 # 4: ノーツにロングノーツ中間点の種別(longNoteStep: normal/hidden/skip)を追加。
+# 5: ロングノーツ始点/終点の「なし」タイプ(NoteFlag.hidden)を追加。
 BEA_SIGNATURE = b"BEATiCA"
-BEA_VERSION = 4
+BEA_VERSION = 5
+
+# --- バンドル(.beaprojx) ---
+# 譜面JSONとBGMをZIPでまとめた、音源込みで持ち運べる形式。
+# zipfile（Python標準ライブラリ）だけを使うので全デバイスで動く。
+BUNDLE_FORMAT = "beaprojx"
+BUNDLE_VERSION = 1
+BUNDLE_MANIFEST_ENTRY = "manifest.json"
+BUNDLE_PROJECT_ENTRY = "project.beaproj"
+
+# zlib が無い環境でも ZIP を作れるようにする（音声は常に無圧縮）
+try:
+    import zlib  # noqa: F401
+
+    BUNDLE_JSON_COMPRESSION = zipfile.ZIP_DEFLATED
+except ImportError:  # pragma: no cover
+    BUNDLE_JSON_COMPRESSION = zipfile.ZIP_STORED
 
 
 class BeaVersionError(ValueError):
@@ -228,6 +248,151 @@ def loadProject(path: Path) -> tuple[Chart, str]:
         d = json.load(f)
     bgm = d.get("bgm", "") or ""
     return chartFromDict(d), bgm
+
+
+# --- バンドル（.beaprojx: ZIPに譜面JSON+BGM） ---
+def _isSafeBundleEntry(name: str) -> bool:
+    """ZIP内パスとして安全か（絶対パス・親ディレクトリ参照を禁止）"""
+    if not name or "\\" in name:
+        return False
+    path = PurePosixPath(name)
+    if path.is_absolute() or ".." in path.parts:
+        return False
+    # Windowsドライブレター対策
+    return not (path.parts and ":" in path.parts[0])
+
+
+def _safeBundleBasename(name: str) -> str:
+    """ZIP内の音声名から、展開先に使えるファイル名を作る"""
+    base = PurePosixPath(name).name.replace("\\", "_")
+    base = "".join(
+        char if char not in '\\/:*?"<>|' else "_" for char in base
+    ).strip()
+    base = base.rstrip(". ")
+    if base in ("", ".", ".."):
+        return "audio.bin"
+    return base
+
+
+def saveProjectBundle(
+    chart: Chart, path: Path, bgm_path: str | None = None
+) -> None:
+    """譜面JSONとBGMをZIPでまとめた .beaprojx を書き出す。
+
+    音声は再圧縮せず ZIP_STORED で格納する（mp3/ogg等は既に圧縮済みで、
+    モバイルでの保存時間を増やさないため）。
+    """
+    audio_path: Path | None = None
+    audio_entry = ""
+    if bgm_path:
+        audio_path = Path(bgm_path)
+        if not audio_path.is_file():
+            raise FileNotFoundError(f"音声ファイルが見つかりません: {bgm_path}")
+        raw_name = str(bgm_path).replace("\\", "/").rsplit("/", 1)[-1]
+        name = raw_name or "audio"
+        if not Path(name).suffix:
+            name += audio_path.suffix or ".bin"
+        audio_entry = f"audio/{name}"
+
+    d = chartToDict(chart)
+    d["bgm"] = audio_entry
+    manifest = {
+        "format": BUNDLE_FORMAT,
+        "version": BUNDLE_VERSION,
+        "project": BUNDLE_PROJECT_ENTRY,
+        "audio": audio_entry,
+    }
+
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_name(path.name + ".tmp")
+    try:
+        with zipfile.ZipFile(tmp, "w", allowZip64=True) as zf:
+            zf.writestr(
+                BUNDLE_MANIFEST_ENTRY,
+                json.dumps(manifest, ensure_ascii=False, indent=2).encode(
+                    "utf-8"
+                ),
+                compress_type=BUNDLE_JSON_COMPRESSION,
+            )
+            zf.writestr(
+                BUNDLE_PROJECT_ENTRY,
+                json.dumps(d, ensure_ascii=False, indent=2).encode("utf-8"),
+                compress_type=BUNDLE_JSON_COMPRESSION,
+            )
+            if audio_path is not None and audio_entry:
+                zf.write(
+                    audio_path,
+                    arcname=audio_entry,
+                    compress_type=zipfile.ZIP_STORED,
+                )
+        os.replace(tmp, path)
+    finally:
+        try:
+            tmp.unlink()
+        except FileNotFoundError:
+            pass
+
+
+def loadProjectBundle(path: Path, extract_dir: Path) -> tuple[Chart, str]:
+    """ZIPの .beaprojx を読み込み、(譜面, 展開したBGMパス) を返す。
+
+    BGMは extract_dir に展開する。extract_dir は呼び出し側で一意な
+    ディレクトリを用意すること。
+    """
+    try:
+        with zipfile.ZipFile(path, "r") as zf:
+            try:
+                manifest_data = zf.read(BUNDLE_MANIFEST_ENTRY)
+            except KeyError:
+                manifest: dict = {}
+            else:
+                if len(manifest_data) > 8 * 1024 * 1024:
+                    raise ValueError("beaprojx の manifest が大きすぎます")
+                manifest = json.loads(manifest_data.decode("utf-8"))
+
+            if manifest.get("format") not in (None, BUNDLE_FORMAT):
+                raise ValueError("beaprojx 形式ではありません")
+            version = int(manifest.get("version", 0) or 0)
+            if version > BUNDLE_VERSION:
+                raise ValueError(
+                    f"新しいバージョン(v{version})のbeaprojxです"
+                )
+
+            project_entry = str(
+                manifest.get("project") or BUNDLE_PROJECT_ENTRY
+            )
+            if not _isSafeBundleEntry(project_entry):
+                raise ValueError("beaprojx の譜面パスが不正です")
+            try:
+                project_data = zf.read(project_entry)
+            except KeyError as e:
+                raise ValueError(
+                    "beaprojx に譜面ファイルが含まれていません"
+                ) from e
+            if len(project_data) > 256 * 1024 * 1024:
+                raise ValueError("beaprojx の譜面データが大きすぎます")
+            d = json.loads(project_data.decode("utf-8"))
+            chart = chartFromDict(d)
+
+            audio_entry = str(manifest.get("audio") or d.get("bgm") or "")
+            audio_path = ""
+            if audio_entry:
+                if not _isSafeBundleEntry(audio_entry):
+                    raise ValueError("beaprojx の音声パスが不正です")
+                try:
+                    info = zf.getinfo(audio_entry)
+                except KeyError as e:
+                    raise ValueError(
+                        "beaprojx に音声ファイルが含まれていません"
+                    ) from e
+                extract_dir.mkdir(parents=True, exist_ok=True)
+                out_path = extract_dir / _safeBundleBasename(audio_entry)
+                with zf.open(info, "r") as src, open(out_path, "wb") as dst:
+                    shutil.copyfileobj(src, dst, length=1024 * 1024)
+                audio_path = str(out_path)
+            return chart, audio_path
+    except zipfile.BadZipFile as e:
+        raise ValueError("beaprojx ファイルが壊れています") from e
 
 
 # --- 本番バイナリ（.bea: BGMパス無し） ---

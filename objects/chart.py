@@ -2,7 +2,7 @@ import enum
 from dataclasses import dataclass, field
 from pathlib import Path
 
-from objects.note import Change, Layer, LongNote, Note, SkyNote
+from objects.note import Change, Layer, LongNote, Note, NoteFlag, SkyNote
 from objects.types import FixedInteger
 
 
@@ -88,6 +88,21 @@ def normalizeLongNotes(chart: Chart) -> None:
         longNote.steps[:] = steps
         if not steps:
             continue
+
+        # 始点/終点は normal/trace/hidden の3種類。
+        # 中間点はコネクターなので longNote に統一する。
+        lastIndex = len(steps) - 1
+        for index, stepId in enumerate(steps):
+            note = notesById[stepId]
+            if index == 0 or index == lastIndex:
+                if note.flag not in (
+                    NoteFlag.longNote,
+                    NoteFlag.trace,
+                    NoteFlag.hidden,
+                ):
+                    note.flag = NoteFlag.longNote
+            else:
+                note.flag = NoteFlag.longNote
 
         anchorId = steps[0]
         skyById = {sky.id: sky for sky in chart.skyNotes}

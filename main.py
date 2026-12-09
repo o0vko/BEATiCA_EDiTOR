@@ -1,3 +1,4 @@
+import json
 import os
 import sys
 import traceback
@@ -11,11 +12,20 @@ diagnostics.install()
 
 import PySide6
 from PySide6.QtCore import QFile, QFileInfo, QSettings, QSize, Qt, QTimer, QUrl
-from PySide6.QtGui import QAction, QActionGroup, QColor, QIcon, QKeyEvent, QPalette
+from PySide6.QtGui import (
+    QAction,
+    QActionGroup,
+    QColor,
+    QFont,
+    QIcon,
+    QKeyEvent,
+    QPalette,
+)
 from PySide6.QtWidgets import (
     QApplication,
     QFrame,
     QHBoxLayout,
+    QLabel,
     QMainWindow,
     QMenu,
     QMessageBox,
@@ -32,13 +42,24 @@ from objects.audio_engine import AudioEngine
 from objects.chart import Chart, Difficulty
 from objects.edit import EditingChart, EditMode
 from objects.note import Change, Layer
-from objects.serialize import loadProject, saveBinary, saveProject
+from objects.serialize import (
+    loadBinary,
+    loadProject,
+    loadProjectBundle,
+    saveBinary,
+    saveProject,
+    saveProjectBundle,
+)
 from objects.types import FixedInteger
 from widgets.file_dialogs import FileDialogController
 from widgets.settings_view import SettingsDialog, applySavedAudioSettings
 from widgets.timeline_tab import TimelineTab
 
 ICON_SIZES = {"small": 20, "medium": 32, "large": 48}
+
+# 最近開いた譜面（MMW4CC/MMW4UCと同じく最大10件、新しい順）
+RECENT_PROJECTS_KEY = "recent/projects"
+MAX_RECENT_PROJECTS = 10
 
 # p4a sets ANDROID_PRIVATE (and getandroidapkpath) inside the APK.
 IS_ANDROID = "ANDROID_PRIVATE" in os.environ or hasattr(sys, "getandroidapkpath")
@@ -119,6 +140,9 @@ class MainWindow(QMainWindow):
         # 現在のプロジェクト情報
         self.bgmPath: str | None = None
         self.currentProjectPath: Path | None = None
+        # 最近開いた譜面（ファイルメニューに表示する）
+        self.recentMenu: QMenu | None = None
+        self.recentProjectPaths: list[str] = []
         # 終了時の保存確認用（初期状態は保存済み扱い）
         self._savedFingerprint = self._chartFingerprint()
         # 非同期ファイルダイアログ
@@ -159,9 +183,27 @@ class MainWindow(QMainWindow):
         loadProjectAction.triggered.connect(self.loadProject)
         fileMenu.addAction(loadProjectAction)
 
-        exportAction = QAction("本番書き出し (.bea)", self)
-        exportAction.triggered.connect(self.exportBinary)
-        fileMenu.addAction(exportAction)
+        fileMenu.addSeparator()
+        self.recentMenu = fileMenu.addMenu("最近開いた譜面")
+        self.recentProjectPaths = self._readRecentProjects()
+        self._refreshRecentMenu()
+        fileMenu.addSeparator()
+
+        importMenu = fileMenu.addMenu("インポート")
+        importBeaAction = QAction("BEATiCA譜面 (.bea)", self)
+        importBeaAction.triggered.connect(self.importBinary)
+        importMenu.addAction(importBeaAction)
+        importBundleAction = QAction("BEATiCAバンドル (.beaprojx)", self)
+        importBundleAction.triggered.connect(self.importBundle)
+        importMenu.addAction(importBundleAction)
+
+        exportMenu = fileMenu.addMenu("エクスポート")
+        exportBeaAction = QAction("BEATiCA譜面 (.bea)", self)
+        exportBeaAction.triggered.connect(self.exportBinary)
+        exportMenu.addAction(exportBeaAction)
+        exportBundleAction = QAction("BEATiCAバンドル (.beaprojx)", self)
+        exportBundleAction.triggered.connect(self.exportBundle)
+        exportMenu.addAction(exportBundleAction)
 
         fileMenu.addSeparator()
 
@@ -179,8 +221,8 @@ class MainWindow(QMainWindow):
         # 編集
         editMenu = QMenu("編集", self)
         menubar.addMenu(editMenu)
-        editMenu.addAction("元に戻す\tCtrl+Z", self._undo)
-        editMenu.addAction("やり直し\tCtrl+Y", self._redo)
+        editMenu.addAction(self.undoAction)
+        editMenu.addAction(self.redoAction)
         editMenu.addSeparator()
         self.copyAction = editMenu.addAction("コピー\tCtrl+C", self._copy)
         self.pasteAction = editMenu.addAction("ペースト\tCtrl+V", self._paste)
@@ -390,18 +432,116 @@ class MainWindow(QMainWindow):
             directory=str(writableDataDir()),
         )
 
+    def _startImportBinary(self):
+        self._pendingFileAction = "importBinary"
+        self.fileDialogs.openFile(
+            self,
+            "BEATiCA譜面をインポート",
+            "BEATiCA Chart (*.bea)",
+            directory=str(writableDataDir()),
+        )
+
+    def _startImportBundle(self):
+        self._pendingFileAction = "importBundle"
+        self.fileDialogs.openFile(
+            self,
+            "BEATiCAバンドルをインポート",
+            "BEATiCA Bundle (*.beaprojx)",
+            directory=str(writableDataDir()),
+        )
+
     def _startExportBinary(self):
         self._pendingFileAction = "exportBinary"
         self.fileDialogs.saveFile(
             self,
-            "本番書き出し",
+            "BEATiCA譜面をエクスポート",
             "BEATiCA Chart (*.bea)",
             str(writableDataDir() / "chart.bea"),
             directory=str(writableDataDir()),
         )
 
+    def _startExportBundle(self):
+        self._pendingFileAction = "exportBundle"
+        base = writableDataDir()
+        if self.currentProjectPath is not None:
+            suggested = str(self.currentProjectPath.with_suffix(".beaprojx"))
+        else:
+            suggested = str(base / "untitled.beaprojx")
+        self.fileDialogs.saveFile(
+            self,
+            "BEATiCAバンドルをエクスポート",
+            "BEATiCA Bundle (*.beaprojx)",
+            suggested,
+            directory=str(base),
+        )
+
     def importAudio(self):
         self._startOpenAudio()
+
+    def importBinary(self):
+        self._startImportBinary()
+
+    def importBundle(self):
+        self._startImportBundle()
+
+    def _importBinaryFile(self, path: str):
+        """譜面バイナリ(.bea)を読み込む（音声は現在のものを維持）。"""
+        local = self._ensureLocalFile(path)
+        chart = loadBinary(Path(local))
+        self.editing.loadChart(chart)
+        # .beaはプロジェクトファイルではないので、保存先は未設定にする
+        self.currentProjectPath = None
+        self._refreshAllTimelineViews()
+        for tab in self.timelineTabs:
+            tab.canvas.seekToChartStart()
+        # インポート直後の状態を保存済み基準にする（編集後は終了確認が出る）
+        self.markSaved()
+
+    def _importBundleFile(self, path: str):
+        """音声込みバンドル(.beaprojx)をインポートする。
+
+        .beaprojxは「プロジェクト」ではなく、譜面＋音声をまとめた
+        バンドルとして扱う。読み込み後は未保存の譜面になり、
+        保存する場合は通常の.beaprojとして保存する。
+        """
+        local = self._ensureLocalFile(path)
+        import_dir = writableDataDir() / "imports"
+        stamp = datetime.now().strftime("%Y%m%d_%H%M%S_%f")
+        extract_dir = import_dir / f"{stamp}_{Path(local).stem}"
+        chart, bgm = loadProjectBundle(Path(local), extract_dir)
+        self.editing.loadChart(chart)
+        self.currentProjectPath = None
+        if bgm:
+            self.bgmPath = bgm
+            self.player.setSource(QUrl.fromLocalFile(bgm))
+        else:
+            self.bgmPath = None
+            self.player.setSource(QUrl())
+        self._refreshAllTimelineViews()
+        for tab in self.timelineTabs:
+            tab.canvas.seekToChartStart()
+        # インポート直後の状態を保存済み基準にする（編集後は終了確認が出る）
+        self.markSaved()
+
+    def _exportBundleTo(self, path: Path) -> bool:
+        try:
+            saveProjectBundle(self.editing.chart, path, self.bgmPath)
+        except Exception as e:  # noqa: BLE001
+            diagnostics.log(
+                f"[saveProjectBundle failed] path={path}\n"
+                + traceback.format_exc()
+            )
+            QMessageBox.warning(
+                self,
+                "エクスポートに失敗しました",
+                "バンドルを書き込めませんでした。\n\n"
+                f"{path}\n\n{e}",
+            )
+            return False
+        return True
+
+    def exportBundle(self):
+        self._startExportBundle()
 
     def _saveProjectTo(self, path: Path) -> bool:
         """指定パスへ保存し、保存済み状態にする。失敗したら False を返す。"""
@@ -420,6 +560,7 @@ class MainWindow(QMainWindow):
             return False
         self.currentProjectPath = path
         self.markSaved()
+        self._rememberRecentProject(path)
         return True
 
     def _closeAfterSaveIfNeeded(self):
@@ -443,6 +584,158 @@ class MainWindow(QMainWindow):
 
     def loadProject(self):
         self._startLoadProject()
+
+    # --- 最近開いた譜面 ---
+    @staticmethod
+    def _recentPathKey(path: str | Path) -> str:
+        try:
+            return os.path.normcase(os.path.abspath(os.fspath(path)))
+        except (OSError, TypeError):
+            return str(path)
+
+    def _readRecentProjects(self) -> list[str]:
+        raw = QSettings("BEATiCA", "EDiTOR").value(
+            RECENT_PROJECTS_KEY, ""
+        )
+        paths: list[str] = []
+        if isinstance(raw, (list, tuple)):
+            paths = [str(path) for path in raw]
+        elif raw:
+            try:
+                data = json.loads(str(raw))
+            except (TypeError, ValueError):
+                data = []
+            if isinstance(data, list):
+                paths = [str(path) for path in data if path]
+
+        result: list[str] = []
+        seen: set[str] = set()
+        for path in paths:
+            if not path:
+                continue
+            # .beaprojxはバンドルでありプロジェクトではないので履歴に含めない
+            if path.lower().endswith(".beaprojx"):
+                continue
+            key = self._recentPathKey(path)
+            if key in seen:
+                continue
+            seen.add(key)
+            result.append(path)
+        return result[:MAX_RECENT_PROJECTS]
+
+    def _writeRecentProjects(self):
+        settings = QSettings("BEATiCA", "EDiTOR")
+        settings.setValue(
+            RECENT_PROJECTS_KEY,
+            json.dumps(self.recentProjectPaths, ensure_ascii=False),
+        )
+        settings.sync()
+
+    def _rememberRecentProject(self, path: str | Path):
+        text = str(path)
+        if not text or text.lower().endswith(".beaprojx"):
+            return
+        key = self._recentPathKey(text)
+        self.recentProjectPaths = [
+            entry
+            for entry in self.recentProjectPaths
+            if self._recentPathKey(entry) != key
+        ]
+        self.recentProjectPaths.insert(0, text)
+        del self.recentProjectPaths[MAX_RECENT_PROJECTS:]
+        self._writeRecentProjects()
+        self._refreshRecentMenu()
+
+    def _removeRecentProject(self, path: str):
+        key = self._recentPathKey(path)
+        self.recentProjectPaths = [
+            entry
+            for entry in self.recentProjectPaths
+            if self._recentPathKey(entry) != key
+        ]
+        self._writeRecentProjects()
+        self._refreshRecentMenu()
+
+    def _clearRecentProjects(self):
+        self.recentProjectPaths = []
+        self._writeRecentProjects()
+        self._refreshRecentMenu()
+
+    def _refreshRecentMenu(self):
+        menu = self.recentMenu
+        if menu is None:
+            return
+        # メニュー項目のtriggered中にclear()でアクションを即時削除すると
+        # 送信元が消えるため、removeAction + deleteLater で入れ替える。
+        for action in menu.actions():
+            menu.removeAction(action)
+            action.deleteLater()
+
+        if not self.recentProjectPaths:
+            emptyAction = menu.addAction("（履歴なし）")
+            emptyAction.setEnabled(False)
+        else:
+            for path in self.recentProjectPaths:
+                # "&" はメニューのニーモニックになるのでエスケープする
+                action = menu.addAction(path.replace("&", "&&"))
+                action.setToolTip(path)
+                action.triggered.connect(
+                    lambda checked=False, p=path: self._loadRecentProject(p)
+                )
+        menu.addSeparator()
+        clearAction = menu.addAction("履歴をクリア")
+        clearAction.setEnabled(bool(self.recentProjectPaths))
+        if self.recentProjectPaths:
+            clearAction.triggered.connect(self._clearRecentProjects)
+
+    def _loadProjectFile(self, path: str | Path):
+        """プロジェクトを読み込み、最近開いた譜面へ登録する。"""
+        local = self._ensureLocalFile(str(path))
+        chart, bgm = loadProject(Path(local))
+        self.editing.loadChart(chart)
+        self.currentProjectPath = Path(local)
+        if bgm:
+            local_bgm = self._ensureLocalFile(bgm)
+            self.bgmPath = local_bgm
+            self.player.setSource(QUrl.fromLocalFile(local_bgm))
+        else:
+            self.bgmPath = None
+        self._refreshAllTimelineViews()
+        # 読み込み後は1小節の1拍目（スナップ位置）へ移動する
+        for tab in self.timelineTabs:
+            tab.canvas.seekToChartStart()
+        self.markSaved()
+        self._rememberRecentProject(self.currentProjectPath)
+
+    def _loadRecentProject(self, path: str):
+        if not Path(path).is_file():
+            answer = QMessageBox.question(
+                self,
+                "ファイルが見つかりません",
+                "最近開いた譜面が見つかりません。\n\n"
+                f"{path}\n\n"
+                "最近開いた譜面のリストから削除しますか？",
+                QMessageBox.StandardButton.Yes
+                | QMessageBox.StandardButton.No,
+                QMessageBox.StandardButton.No,
+            )
+            if answer == QMessageBox.StandardButton.Yes:
+                self._removeRecentProject(path)
+            return
+
+        try:
+            self._loadProjectFile(path)
+        except Exception as e:  # noqa: BLE001
+            diagnostics.log(
+                f"[recent project load failed] path={path}\n"
+                + traceback.format_exc()
+            )
+            QMessageBox.warning(
+                self,
+                "ファイル操作に失敗しました",
+                "プロジェクトを読み込めませんでした。\n\n"
+                f"{path}\n\n{e}",
+            )
 
     def exportBinary(self):
         self._startExportBinary()
@@ -471,28 +764,29 @@ class MainWindow(QMainWindow):
                 self.player.setSource(QUrl.fromLocalFile(local))
                 self.chartAreaCanvas.syncWidth()
             elif action == "saveProject":
-                target = path if path.endswith(".beaproj") else f"{path}.beaproj"
+                target = (
+                    path
+                    if path.lower().endswith(".beaproj")
+                    else f"{path}.beaproj"
+                )
                 if self._saveProjectTo(Path(target)):
                     self._closeAfterSaveIfNeeded()
             elif action == "loadProject":
-                local = self._ensureLocalFile(path)
-                chart, bgm = loadProject(Path(local))
-                self.editing.loadChart(chart)
-                self.currentProjectPath = Path(local)
-                if bgm:
-                    local_bgm = self._ensureLocalFile(bgm)
-                    self.bgmPath = local_bgm
-                    self.player.setSource(QUrl.fromLocalFile(local_bgm))
-                else:
-                    self.bgmPath = None
-                self._refreshAllTimelineViews()
-                # 読み込み後は1小節の1拍目（スナップ位置）へ移動する
-                for tab in self.timelineTabs:
-                    tab.canvas.seekToChartStart()
-                self.markSaved()
+                self._loadProjectFile(path)
+            elif action == "importBinary":
+                self._importBinaryFile(path)
+            elif action == "importBundle":
+                self._importBundleFile(path)
             elif action == "exportBinary":
-                target = path if path.endswith(".bea") else f"{path}.bea"
+                target = path if path.lower().endswith(".bea") else f"{path}.bea"
                 saveBinary(self.editing.chart, Path(target))
+            elif action == "exportBundle":
+                target = (
+                    path
+                    if path.lower().endswith(".beaprojx")
+                    else f"{path}.beaprojx"
+                )
+                self._exportBundleTo(Path(target))
         except Exception as e:  # noqa: BLE001
             diagnostics.log(
                 f"[file action failed] action={action} path={path}\n"
@@ -555,6 +849,31 @@ class MainWindow(QMainWindow):
         toolbar = QToolBar("メインツールバー", self)
         self.toolbar = toolbar
         self._addToolBar(toolbar)
+
+        # Undo / Redo（メニュー・メインツールバー・タッチバーで共有）
+        self.undoAction = QAction(
+            QIcon(Const.assetPath("images", "icons", "toolbar", "undo.png")),
+            "元に戻す",
+            self,
+        )
+        self.undoAction.setShortcut("Ctrl+Z")
+        self.undoAction.setToolTip("元に戻す (Ctrl+Z)")
+        self.undoAction.setEnabled(False)
+        self.undoAction.triggered.connect(self._undo)
+        toolbar.addAction(self.undoAction)
+
+        self.redoAction = QAction(
+            QIcon(Const.assetPath("images", "icons", "toolbar", "redo.png")),
+            "やり直し",
+            self,
+        )
+        self.redoAction.setShortcut("Ctrl+Y")
+        self.redoAction.setToolTip("やり直し (Ctrl+Y)")
+        self.redoAction.setEnabled(False)
+        self.redoAction.triggered.connect(self._redo)
+        toolbar.addAction(self.redoAction)
+
+        toolbar.addSeparator()
 
         actionGroup = QActionGroup(self)
         actionGroup.setExclusive(True)
@@ -624,25 +943,10 @@ class MainWindow(QMainWindow):
         self.touchBar = touchBar
         self._addToolBar(touchBar)
 
-        touchUndoAction = QAction(
-            QIcon(Const.assetPath("images", "icons", "toolbar", "undo.png")),
-            "元に戻す",
-            self,
-        )
-        touchUndoAction.setToolTip("元に戻す")
-        touchUndoAction.triggered.connect(self._undo)
-        touchBar.addAction(touchUndoAction)
-        self.touchUndoAction = touchUndoAction
-
-        touchRedoAction = QAction(
-            QIcon(Const.assetPath("images", "icons", "toolbar", "redo.png")),
-            "やり直し",
-            self,
-        )
-        touchRedoAction.setToolTip("やり直し")
-        touchRedoAction.triggered.connect(self._redo)
-        touchBar.addAction(touchRedoAction)
-        self.touchRedoAction = touchRedoAction
+        touchBar.addAction(self.undoAction)
+        touchBar.addAction(self.redoAction)
+        self.touchUndoAction = self.undoAction
+        self.touchRedoAction = self.redoAction
 
         touchBar.addSeparator()
 
@@ -738,6 +1042,19 @@ class MainWindow(QMainWindow):
         self.playPauseAction.triggered.connect(self._togglePlay)
         playbackBar.addAction(self.playPauseAction)
 
+        # 再生位置（MMW4CC/MMW4UCと同じ 分:秒:センチ秒 表示）
+        self.playbackTimeLabel = QLabel("00:00:00")
+        timeFont = QFont("Monospace")
+        timeFont.setStyleHint(QFont.StyleHint.Monospace)
+        self.playbackTimeLabel.setFont(timeFont)
+        self.playbackTimeLabel.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self.playbackTimeLabel.setToolTip("再生位置 (分:秒:センチ秒)")
+        self.playbackTimeLabel.setMinimumWidth(
+            self.playbackTimeLabel.fontMetrics().horizontalAdvance("00:00:00")
+            + 16
+        )
+        playbackBar.addWidget(self.playbackTimeLabel)
+
         stepForwardAction = QAction(
             QIcon(Const.assetPath("images", "icons", "toolbar", "step_forward.png")),
             "1ビートスナップ進める",
@@ -749,6 +1066,7 @@ class MainWindow(QMainWindow):
         self.stepForwardAction = stepForwardAction
 
         self.applyIconSize()
+        self._updatePlaybackTimeLabel()
 
     def onSnapIgnoreToggled(self, checked: bool):
         self.chartAreaCanvas.forceNoSnap = checked
@@ -758,6 +1076,26 @@ class MainWindow(QMainWindow):
         self.playPauseAction.setIcon(
             QIcon(Const.assetPath("images", "icons", "toolbar", f"{iconName}.png"))
         )
+
+    @staticmethod
+    def _formatPlaybackTime(seconds: float) -> str:
+        """秒を MMW4CC/MMW4UC 風の 分:秒:センチ秒 へ変換する。"""
+        totalCs = max(0, int(seconds * 100))
+        minutes, remainder = divmod(totalCs, 6000)
+        secs, cs = divmod(remainder, 100)
+        return f"{minutes:02d}:{secs:02d}:{cs:02d}"
+
+    def _updatePlaybackTimeLabel(self):
+        label = getattr(self, "playbackTimeLabel", None)
+        if label is None:
+            return
+        canvas = getattr(self, "chartAreaCanvas", None)
+        seconds = canvas.smoothTime if canvas is not None else 0.0
+        label.setText(self._formatPlaybackTime(seconds))
+
+    def _onPlaybackAdvanced(self, tab: TimelineTab):
+        if tab is getattr(self, "_activeTimelineTab", None):
+            self._updatePlaybackTimeLabel()
 
     def applyIconSize(self):
         key = str(QSettings("BEATiCA", "EDiTOR").value("ui/iconSize", "medium"))
@@ -787,6 +1125,10 @@ class MainWindow(QMainWindow):
         self.deleteAction.setEnabled(hasSel)
         self.pasteAction.setEnabled(hasClip and pasteable)
         self.selectAllAction.setEnabled(bool(cv.editing.chart.notes))
+        # Undo/Redoは履歴の有無で有効化（空popを防ぐ）
+        if hasattr(self, "undoAction"):
+            self.undoAction.setEnabled(cv.editing.canUndo())
+            self.redoAction.setEnabled(cv.editing.canRedo())
         # タッチ操作バーも同様に更新
         self.touchCopyAction.setEnabled(hasSel)
         self.touchDeleteAction.setEnabled(hasSel)
@@ -876,6 +1218,10 @@ class MainWindow(QMainWindow):
         tab.canvas.noteSelectionChanged.connect(self._onNoteSelectionChangedForOverlay)
         tab.canvas.clipboardChanged.connect(self._updateEditActionsSafe)
         tab.canvas.playbackStateChanged.connect(self.onPlaybackStateChanged)
+        tab.canvas.playbackAdvanced.connect(
+            lambda t=tab: self._onPlaybackAdvanced(t)
+        )
+        tab.canvas.chartEdited.connect(self._updateEditActionsSafe)
         tab.canvas.pasteModeChanged.connect(self._onPasteModeChanged)
         if tab.innerTabs is not None:
             tab.innerTabs.currentChanged.connect(
@@ -939,6 +1285,7 @@ class MainWindow(QMainWindow):
         self._updateEditActionsSafe()
         self._onNoteSelectionChangedForOverlay()
         self._onPasteModeChanged(tab.canvas.pasteData is not None)
+        self._updatePlaybackTimeLabel()
         QTimer.singleShot(0, tab.canvas.syncWidth)
 
     def _onTimelineInnerTabChanged(self, tab: TimelineTab):

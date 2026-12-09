@@ -10,6 +10,9 @@ class NoteFlag(enum.Enum):
     trace = 1
     damage = 2
     longNote = 3
+    # ロングノーツの始点/終点タイプ「なし」用。
+    # MMWの NoteFlag::Hidden 相当（始点/終点キャップを描かない）。
+    hidden = 4
 
 
 class FlickType(enum.Enum):
