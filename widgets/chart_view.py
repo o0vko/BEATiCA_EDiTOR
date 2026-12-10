@@ -241,6 +241,9 @@ class ChartViewWidget(QWidget):
         self.resizeStartX: float = 0.0
 
         self.tapNotePixMap = QPixmap(Const.assetPath("images", "tap_note.png"))
+        self.damageNotePixMap = QPixmap(
+            Const.assetPath("images", "damage_note.png")
+        )
         self.traceNotePixMap = QPixmap(Const.assetPath("images", "trace_note.png"))
         self.longNotePixMap = QPixmap(Const.assetPath("images", "long_note.png"))
         self.longNoteConnectorPixMap = QPixmap(
@@ -1199,9 +1202,13 @@ class ChartViewWidget(QWidget):
 
         # 先頭イベントの拍（＝1小節の1拍目）をスナップグリッドに合わせる
         beat = self.snapBeat(changes[0].beat)
+        self.goToBeat(beat)
+
+    def goToBeat(self, beat: float):
+        """指定拍へシークし、再生位置がビューポート内に来るようスクロールする。"""
         try:
             self.seekTo(self.getTimeFromBeat(beat))
-        except ValueError:
+        except (TypeError, ValueError):
             return
 
         # 再生位置がビューポートの所定位置に来るようスクロールする
@@ -1607,6 +1614,8 @@ class ChartViewWidget(QWidget):
             self.placeNoteWithResize(pos, NoteFlag.trace, FlickType.none, noSnap)
         elif mode == EditMode.FLICK_NOTE:
             self.placeNoteWithResize(pos, NoteFlag.none, FlickType.up, noSnap)
+        elif mode == EditMode.DAMAGE_NOTE:
+            self.placeNoteWithResize(pos, NoteFlag.damage, FlickType.none, noSnap)
         elif mode == EditMode.SKY_NOTE:
             self.placeSkyNote(pos, noSnap)
         elif mode == EditMode.EVENT:
@@ -1909,6 +1918,9 @@ class ChartViewWidget(QWidget):
         """選択ノーツにスカイノーツを付ける（通常/ロングで同じ規則）"""
         with self.editing.editGroup():
             for note in list(self.editing.selectedNotes):
+                # ダメージノーツはスカイノーツを持てない
+                if note.flag == NoteFlag.damage:
+                    continue
                 # ロングノーツは始点だけがスカイノーツを持てる
                 longNote = self._longNoteOf(note)
                 if (
@@ -2579,6 +2591,7 @@ class ChartViewWidget(QWidget):
             EditMode.TRACE_NOTE,
             EditMode.FLICK_NOTE,
             EditMode.SKY_NOTE,
+            EditMode.DAMAGE_NOTE,
             EditMode.LONG_NOTE,
             EditMode.LONG_NOTE_CONNECTOR,
         ):
@@ -2596,6 +2609,7 @@ class ChartViewWidget(QWidget):
                 EditMode.TRACE_NOTE,
                 EditMode.FLICK_NOTE,
                 EditMode.SKY_NOTE,
+                EditMode.DAMAGE_NOTE,
                 EditMode.EVENT,
             ):
                 self.hoverLane = lane
@@ -2829,6 +2843,8 @@ class ChartViewWidget(QWidget):
         parts = [f"beat {note.beat:.2f}", f"lane {note.lane:g}"]
         if note.flag == NoteFlag.trace:
             parts.append("トレース")
+        elif note.flag == NoteFlag.damage:
+            parts.append("ダメージ")
         if note.flickType != FlickType.none:
             parts.append("フリック")
         return " / ".join(parts)
@@ -2965,18 +2981,32 @@ class ChartViewWidget(QWidget):
         if mode == EditMode.SKY_NOTE:
             self.attachSkyNoteToSelection()
             return
-        if mode in (EditMode.TAP_NOTE, EditMode.TRACE_NOTE, EditMode.FLICK_NOTE):
-            # スカイノーツなら解除
-            self.detachSkyNoteFromSelection()
-            for note in self.editing.selectedNotes:
-                if mode == EditMode.TAP_NOTE:
-                    note.flag = NoteFlag.none
-                    note.flickType = FlickType.none
-                elif mode == EditMode.TRACE_NOTE:
-                    note.flag = NoteFlag.trace
-                    note.flickType = FlickType.none
-                elif mode == EditMode.FLICK_NOTE:
-                    note.flickType = FlickType.up
+        if mode in (
+            EditMode.TAP_NOTE,
+            EditMode.TRACE_NOTE,
+            EditMode.FLICK_NOTE,
+            EditMode.DAMAGE_NOTE,
+        ):
+            with self.editing.editGroup():
+                # スカイノーツなら解除
+                self.detachSkyNoteFromSelection()
+                before = self.editing.captureState()
+                for note in self.editing.selectedNotes:
+                    if mode == EditMode.TAP_NOTE:
+                        note.flag = NoteFlag.none
+                        note.flickType = FlickType.none
+                    elif mode == EditMode.TRACE_NOTE:
+                        note.flag = NoteFlag.trace
+                        note.flickType = FlickType.none
+                    elif mode == EditMode.FLICK_NOTE:
+                        note.flickType = FlickType.up
+                    elif mode == EditMode.DAMAGE_NOTE:
+                        # ダメージノーツはロングノーツのステップになれない
+                        if self._longNoteContaining(note) is not None:
+                            continue
+                        note.flag = NoteFlag.damage
+                        note.flickType = FlickType.none
+                self.editing.recordStateChange(before)
         self.noteSelectionChanged.emit()
         self.onChartChanged()
 
@@ -3974,6 +4004,7 @@ class ChartViewWidget(QWidget):
                     | NoteFlag.trace
                     | NoteFlag.hidden
                     | NoteFlag.longNote
+                    | NoteFlag.damage
                 ):
                     noteWidth = max(1, note.width) * laneWidth
                     rect = QRect(
@@ -4029,6 +4060,12 @@ class ChartViewWidget(QWidget):
                         # スカイノーツもタップ/トレース/フリックで色分けする
                         pixmap = self._skyPixmapForNote(
                             note, fallback=self.tapNotePixMap
+                        )
+                    elif note.flag == NoteFlag.damage:
+                        pixmap = (
+                            self.damageNotePixMap
+                            if not self.damageNotePixMap.isNull()
+                            else self.tapNotePixMap
                         )
                     elif note.flickType != FlickType.none:
                         if note.flag == NoteFlag.trace:
@@ -4096,6 +4133,7 @@ class ChartViewWidget(QWidget):
                     # フリックノーツは方向矢印を重ねて描画（スカイ含む）
                     if (
                         note.flickType != FlickType.none
+                        and note.flag != NoteFlag.damage
                         and not isConnector
                         and not hiddenEndpoint
                     ):
@@ -4530,6 +4568,7 @@ class ChartViewWidget(QWidget):
             EditMode.TRACE_NOTE,
             EditMode.FLICK_NOTE,
             EditMode.SKY_NOTE,
+            EditMode.DAMAGE_NOTE,
         ):
             # 通常ノーツプレビュー
             if mode == EditMode.TAP_NOTE:
@@ -4540,6 +4579,12 @@ class ChartViewWidget(QWidget):
                 pixmap = (
                     self.flickNotePixMap
                     if not self.flickNotePixMap.isNull()
+                    else self.tapNotePixMap
+                )
+            elif mode == EditMode.DAMAGE_NOTE:
+                pixmap = (
+                    self.damageNotePixMap
+                    if not self.damageNotePixMap.isNull()
                     else self.tapNotePixMap
                 )
             else:  # EditMode.SKY_NOTE
@@ -4723,6 +4768,12 @@ class ChartViewWidget(QWidget):
         """貼り付けプレビュー用テクスチャを選ぶ。"""
         flag = item["flag"]
         flick = item["flickType"]
+        if flag == NoteFlag.damage:
+            return (
+                self.damageNotePixMap
+                if not self.damageNotePixMap.isNull()
+                else self.tapNotePixMap
+            )
         if flick != FlickType.none:
             if flag == NoteFlag.trace:
                 return (

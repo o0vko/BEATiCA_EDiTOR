@@ -1,4 +1,5 @@
 from PySide6.QtCore import Qt, Signal
+from PySide6.QtGui import QColor
 from PySide6.QtWidgets import (
     QAbstractItemView,
     QCheckBox,
@@ -10,6 +11,7 @@ from PySide6.QtWidgets import (
     QLabel,
     QLineEdit,
     QListWidget,
+    QListWidgetItem,
     QProxyStyle,
     QPushButton,
     QScrollArea,
@@ -192,6 +194,8 @@ class DetailsViewWidget(QWidget):
     otherLayerModeChanged = Signal(bool)
     # 指定小節へ移動（1始まりの通し番号）
     gotoMeasureRequested = Signal(int)
+    # 指定拍へ移動（統計タブの重なり警告クリックなど）
+    goToBeatRequested = Signal(float)
     # タイムライン速度変更
     speedChanged = Signal(float)
     # ハイスピード補完（現在イベント→次イベント）
@@ -709,7 +713,6 @@ class DetailsViewWidget(QWidget):
 
     def setupStatsTab(self):
         layout = QVBoxLayout()
-        layout.setAlignment(Qt.AlignmentFlag.AlignTop)
 
         self.statsTable = QTableWidget(0, 2)
         self.statsTable.setHorizontalHeaderLabels(["項目", "数"])
@@ -720,6 +723,12 @@ class DetailsViewWidget(QWidget):
         self.statsTable.setSelectionMode(
             QAbstractItemView.SelectionMode.NoSelection
         )
+        self.statsTable.setVerticalScrollBarPolicy(
+            Qt.ScrollBarPolicy.ScrollBarAlwaysOff
+        )
+        self.statsTable.setSizePolicy(
+            QSizePolicy.Policy.Preferred, QSizePolicy.Policy.Fixed
+        )
         self.statsTable.horizontalHeader().setSectionResizeMode(
             0, QHeaderView.ResizeMode.Stretch
         )
@@ -728,16 +737,52 @@ class DetailsViewWidget(QWidget):
         )
         layout.addWidget(self.statsTable)
 
+        self.statsOverlapTitle = QLabel()
+        self.statsOverlapTitle.setWordWrap(True)
+        self.statsOverlapTitle.setTextFormat(Qt.TextFormat.PlainText)
+        self.statsOverlapTitle.setStyleSheet(
+            "color: #ff8a80; font-weight: bold;"
+        )
+        self.statsOverlapTitle.setVisible(False)
+        layout.addWidget(self.statsOverlapTitle)
+
+        self.statsOverlapList = QListWidget()
+        self.statsOverlapList.setSelectionMode(
+            QAbstractItemView.SelectionMode.SingleSelection
+        )
+        self.statsOverlapList.setUniformItemSizes(True)
+        self.statsOverlapList.setTextElideMode(Qt.TextElideMode.ElideRight)
+        self.statsOverlapList.setStyleSheet(
+            "QListWidget::item { padding: 5px 2px; }"
+        )
+        self.statsOverlapList.setHorizontalScrollBarPolicy(
+            Qt.ScrollBarPolicy.ScrollBarAlwaysOff
+        )
+        self.statsOverlapList.setVerticalScrollBarPolicy(
+            Qt.ScrollBarPolicy.ScrollBarAlwaysOff
+        )
+        self.statsOverlapList.setSizePolicy(
+            QSizePolicy.Policy.Preferred, QSizePolicy.Policy.Fixed
+        )
+        self.statsOverlapList.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.statsOverlapList.itemClicked.connect(self._onOverlapItemClicked)
+        self.statsOverlapList.itemActivated.connect(self._onOverlapItemClicked)
+        self.statsOverlapList.setVisible(False)
+        layout.addWidget(self.statsOverlapList)
+
         self.statsComboNote = QLabel(
-            "コンボ: 通常ノーツ +1\n"
+            "コンボ: 通常ノーツ・ダメージ +1\n"
             "ロング: 始点/終点が「なし」以外 +1、中間点が「不可視」以外 +1、\n"
             "長さ8分音符ごとに+1（BPMが240以上の場合は4分音符単位）"
         )
         self.statsComboNote.setWordWrap(True)
         layout.addWidget(self.statsComboNote)
 
-        self.statsTab = QWidget()
-        self.statsTab.setLayout(layout)
+        # ウィジェットを上寄せにする。layout 自体に AlignTop を付けると、
+        # 表の高さを後から変更したときに位置計算が崩れることがある。
+        layout.addStretch(1)
+
+        self.statsTab = self._scrollable(layout)
 
     def _onTabChanged(self, index: int):
         if index == getattr(self, "_statsTabIndex", -1):
@@ -754,11 +799,13 @@ class DetailsViewWidget(QWidget):
             ("トレース", stats.traces),
             ("フリック", stats.flicks),
             ("フリックトレース", stats.flick_traces),
+            ("ダメージノーツ", stats.damages),
             ("ロングノーツ", stats.holds),
             ("ロング中間点", stats.connectors),
             ("スカイノーツ", stats.skies),
             ("総ノーツ数", stats.total),
             ("コンボ", stats.combo),
+            ("重なり警告", len(stats.overlaps)),
         )
 
         self.statsTable.setRowCount(len(rows))
@@ -768,13 +815,99 @@ class DetailsViewWidget(QWidget):
             valueItem.setTextAlignment(
                 Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter
             )
-            if label == "コンボ":
+            isCombo = label == "コンボ"
+            isOverlap = label == "重なり警告" and bool(stats.overlaps)
+            if isCombo or isOverlap:
                 font = valueItem.font()
                 font.setBold(True)
                 valueItem.setFont(font)
                 labelItem.setFont(font)
+            if isOverlap:
+                valueItem.setForeground(QColor("#ff8a80"))
             self.statsTable.setItem(row, 0, labelItem)
             self.statsTable.setItem(row, 1, valueItem)
+
+        # 表自体は内側でスクロールさせず、タブ全体をスクロールさせる。
+        self.statsTable.resizeRowsToContents()
+        self.statsTable.setFixedHeight(
+            self.statsTable.horizontalHeader().height()
+            + self.statsTable.verticalHeader().length()
+            + 2 * self.statsTable.frameWidth()
+        )
+
+        overlaps = stats.overlaps
+        self.statsOverlapList.clear()
+        if not overlaps:
+            self.statsOverlapTitle.clear()
+            self.statsOverlapTitle.setVisible(False)
+            self.statsOverlapList.setVisible(False)
+            self.statsOverlapList.setFixedHeight(0)
+            return
+
+        self.statsOverlapTitle.setText(
+            f"ノーツが重なっている箇所があります（{len(overlaps)}箇所）"
+        )
+        self.statsOverlapTitle.setVisible(True)
+
+        notesById = {note.id: note for note in self.editing.chart.notes}
+        maxItems = 20
+        for issue in overlaps[:maxItems]:
+            labelA = self._overlapNoteLabel(notesById.get(issue.noteA))
+            labelB = self._overlapNoteLabel(notesById.get(issue.noteB))
+            item = QListWidgetItem(
+                f"拍 {issue.beat:.3f}: {labelA}と{labelB}が重なっています"
+            )
+            item.setData(Qt.ItemDataRole.UserRole, issue.beat)
+            item.setToolTip(
+                f"拍 {issue.beat:.3f}\n"
+                f"{labelA} "
+                f"[レーン {issue.laneA:.2f}〜{issue.laneA + issue.widthA:.2f}]\n"
+                f"{labelB} "
+                f"[レーン {issue.laneB:.2f}〜{issue.laneB + issue.widthB:.2f}]\n"
+                "クリックでこの拍へ移動"
+            )
+            self.statsOverlapList.addItem(item)
+        if len(overlaps) > maxItems:
+            rest = QListWidgetItem(f"ほか {len(overlaps) - maxItems} 箇所")
+            rest.setFlags(Qt.ItemFlag.NoItemFlags)
+            self.statsOverlapList.addItem(rest)
+
+        self.statsOverlapList.setVisible(True)
+        rowHeight = self.statsOverlapList.sizeHintForRow(0)
+        if rowHeight <= 0:
+            rowHeight = self.statsOverlapList.fontMetrics().height() + 8
+        self.statsOverlapList.setFixedHeight(
+            rowHeight * self.statsOverlapList.count()
+            + 2 * self.statsOverlapList.frameWidth()
+        )
+
+    def _onOverlapItemClicked(self, item: QListWidgetItem):
+        """重なり警告をクリックしたら、その拍へ移動する。"""
+        beat = item.data(Qt.ItemDataRole.UserRole)
+        if beat is None:
+            return
+        try:
+            beatValue = float(beat)
+        except (TypeError, ValueError):
+            return
+        self.goToBeatRequested.emit(beatValue)
+
+    @staticmethod
+    def _overlapNoteLabel(note) -> str:
+        """重なり警告に表示するノーツ名を返す。"""
+        if note is None:
+            return "不明なノーツ"
+        if note.flag == NoteFlag.hidden:
+            return "ロング端点（判定なし）"
+        if note.flag == NoteFlag.damage:
+            return "ダメージノーツ"
+        if note.flickType != FlickType.none:
+            return "フリック"
+        if note.flag == NoteFlag.longNote:
+            return "ロング端点"
+        if note.flag == NoteFlag.trace:
+            return "トレース"
+        return "タップ"
 
     def setupNoteTab(self):
         layout = QVBoxLayout()
@@ -847,6 +980,11 @@ class DetailsViewWidget(QWidget):
         self.traceCheck = QCheckBox("トレース")
         self.traceCheck.toggled.connect(self.onTraceChanged)
         layout.addWidget(self.traceCheck)
+
+        # ダメージ（通常ノーツ用）
+        self.damageCheck = QCheckBox("ダメージ")
+        self.damageCheck.toggled.connect(self.onDamageChanged)
+        layout.addWidget(self.damageCheck)
 
         # フリックの方向
         self.flickTypeLabel = QLabel("フリックの方向")
@@ -1138,7 +1276,10 @@ class DetailsViewWidget(QWidget):
 
         ロングノーツは始点だけがスカイノーツを持てる（終点・中継点に
         別途スカイノーツを付けることはできない）。通常ノーツは常に可。
+        ダメージノーツはスカイノーツを持てない。
         """
+        if note.flag == NoteFlag.damage:
+            return False
         ln = self._containingLongNote(note)
         if ln is None or not ln.steps:
             return True
@@ -1156,8 +1297,52 @@ class DetailsViewWidget(QWidget):
             # ロングノーツの始点/終点は専用のタイプコンボで設定する
             if self._containingLongNote(note) is not None:
                 continue
-            note.flag = NoteFlag.trace if checked else NoteFlag.none
+            if checked:
+                note.flag = NoteFlag.trace
+            elif note.flag == NoteFlag.trace:
+                note.flag = NoteFlag.none
+        if checked:
+            self.damageCheck.blockSignals(True)
+            self.damageCheck.setChecked(False)
+            self.damageCheck.blockSignals(False)
         self.editing.recordStateChange(before)
+        self.chartChanged.emit()
+
+    def onDamageChanged(self, checked: bool):
+        with self.editing.editGroup():
+            if checked and any(
+                self._noteHasSky(note) for note in self.editing.selectedNotes
+            ):
+                # スカイノーツ付きのノーツをダメージ化するときは先に外す
+                self.detachSkyNoteRequested.emit()
+            before = self.editing.captureState()
+            changed = False
+            for note in self.editing.selectedNotes:
+                # ロングノーツの始点/終点は専用のタイプコンボで設定する
+                if self._containingLongNote(note) is not None:
+                    continue
+                if checked:
+                    if note.flag != NoteFlag.damage:
+                        note.flag = NoteFlag.damage
+                        changed = True
+                    note.flickType = FlickType.none
+                elif note.flag == NoteFlag.damage:
+                    note.flag = NoteFlag.none
+                    changed = True
+            if checked:
+                self.traceCheck.blockSignals(True)
+                self.traceCheck.setChecked(False)
+                self.traceCheck.blockSignals(False)
+                self.flickTypeCombo.blockSignals(True)
+                self.flickTypeCombo.setCurrentText(FlickType.none.name)
+                self.flickTypeCombo.blockSignals(False)
+                if changed:
+                    # スカイ解除の通知で updateNoteInfo が走っても
+                    # チェック状態が戻らないようにする
+                    self.damageCheck.blockSignals(True)
+                    self.damageCheck.setChecked(True)
+                    self.damageCheck.blockSignals(False)
+            self.editing.recordStateChange(before)
         self.chartChanged.emit()
 
     def _setHoldEndpointFlag(self, target: NoteFlag, isStart: bool):
@@ -1197,6 +1382,12 @@ class DetailsViewWidget(QWidget):
             # 中間点（コネクター）はフリック非対応
             if self._isConnector(note):
                 continue
+            # ダメージノーツにフリック方向を付けた場合は通常フリックへ
+            if flick != FlickType.none and note.flag == NoteFlag.damage:
+                note.flag = NoteFlag.none
+                self.damageCheck.blockSignals(True)
+                self.damageCheck.setChecked(False)
+                self.damageCheck.blockSignals(False)
             note.flickType = flick
         self.editing.recordStateChange(before)
         self.chartChanged.emit()
@@ -1288,6 +1479,10 @@ class DetailsViewWidget(QWidget):
         self.traceCheck.setChecked(first.flag == NoteFlag.trace)
         self.traceCheck.blockSignals(False)
 
+        self.damageCheck.blockSignals(True)
+        self.damageCheck.setChecked(first.flag == NoteFlag.damage)
+        self.damageCheck.blockSignals(False)
+
         self.flickTypeCombo.blockSignals(True)
         self.flickTypeCombo.setCurrentText(first.flickType.name)
         self.flickTypeCombo.blockSignals(False)
@@ -1362,6 +1557,9 @@ class DetailsViewWidget(QWidget):
         self.traceCheck.setVisible(
             not isConnector and not isHoldStart and not isHoldEnd
         )
+        self.damageCheck.setVisible(
+            not isConnector and not isHoldStart and not isHoldEnd
+        )
         # フリックは始点/終点/通常ノーツのみ（中間点は非対応）
         self.flickTypeLabel.setVisible(not isConnector)
         self.flickTypeCombo.setVisible(not isConnector)
@@ -1406,6 +1604,7 @@ class DetailsViewWidget(QWidget):
             self.holdEndTypeLabel,
             self.holdEndTypeCombo,
             self.traceCheck,
+            self.damageCheck,
             self.flickTypeLabel,
             self.flickTypeCombo,
             self.curveTypeLabel,
@@ -1439,6 +1638,7 @@ class DetailsViewWidget(QWidget):
             self.holdStartTypeCombo,
             self.holdEndTypeCombo,
             self.traceCheck,
+            self.damageCheck,
             self.flickTypeCombo,
             self.attachSkyButton,
             self.detachSkyButton,

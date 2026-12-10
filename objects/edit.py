@@ -136,6 +136,7 @@ class EditMode(Enum):
     EVENT = 5
     FLICK_NOTE = 6
     SKY_NOTE = 7
+    DAMAGE_NOTE = 8
 
 
 @dataclass(kw_only=True)

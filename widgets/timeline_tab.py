@@ -103,6 +103,7 @@ class TimelineTab(QWidget):
         )
         self.detailsView.otherLayerModeChanged.connect(self.canvas.setOtherLayerMode)
         self.detailsView.gotoMeasureRequested.connect(self.canvas.goToMeasure)
+        self.detailsView.goToBeatRequested.connect(self._goToBeat)
         self.detailsView.speedChanged.connect(self.canvas.setPlaybackSpeed)
         self.detailsView.interpolateHiSpeedRequested.connect(
             self.canvas.interpolateHiSpeed
@@ -227,6 +228,14 @@ class TimelineTab(QWidget):
 
     def isViewVisible(self, kind: str) -> bool:
         return not self._viewWidget(kind).isHidden()
+
+    def _goToBeat(self, beat: float):
+        """統計タブの重なり警告から、その拍へ移動する。"""
+        # モバイルのタブ表示では詳細タブが隠れているので、先にタイムラインへ
+        # 戻しておく（ビューポートのサイズを確定させてからスクロールする）。
+        if self.innerTabs is not None and self._innerDetailsIndex is not None:
+            self.innerTabs.setCurrentIndex(self._innerTimelineIndex)
+        self.canvas.goToBeat(beat)
 
     def _onChartChanged(self):
         self.canvas.onChartChanged()

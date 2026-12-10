@@ -460,7 +460,11 @@ class FrontViewWidget(QWidget):
                     x = self.laneToX(note.lane)
                     w = max(1, note.width) * self._laneWidth()
                     painter.setPen(Qt.PenStyle.NoPen)
-                    painter.setBrush(QColor("#4aa3ff"))
+                    painter.setBrush(
+                        QColor("#ff3b3b")
+                        if note.flag == NoteFlag.damage
+                        else QColor("#4aa3ff")
+                    )
                     painter.drawRect(round(x), round(zeroY - 3), round(w), 6)
 
             # ロングノーツ: 再生位置での断面（補間した lane/width）を0.0位置に描く。

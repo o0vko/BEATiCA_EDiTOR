@@ -910,6 +910,11 @@ class MainWindow(QMainWindow):
                 EditMode.FLICK_NOTE,
             ),
             (
+                QIcon(Const.assetPath("images", "icons", "damage_note.png")),
+                "ダメージノーツを配置",
+                EditMode.DAMAGE_NOTE,
+            ),
+            (
                 QIcon(Const.assetPath("images", "icons", "sky_note.png")),
                 "スカイノーツを配置",
                 EditMode.SKY_NOTE,
@@ -1109,7 +1114,7 @@ class MainWindow(QMainWindow):
 
     def onModeSelected(self, mode: EditMode):
         self.editing.editMode = mode
-        # ノーツ選択中は種類を適用（タップ/トレース/フリック/スカイ）
+        # ノーツ選択中は種類を適用（タップ/トレース/フリック/ダメージ/スカイ）
         self.chartAreaCanvas.applyModeToSelection(mode)
         self.updateEditActions()
 
