@@ -929,6 +929,7 @@ class EditingChart:
                     self.chart.skyNotes.append(skyNote)
                 if longNote is not None:
                     longNote.skyNote = skyNote.id
+                    note.skyNote = skyNote.id
                 else:
                     note.skyNote = skyNote.id
             else:
@@ -937,6 +938,7 @@ class EditingChart:
                 ]
                 if longNote is not None:
                     longNote.skyNote = 0
+                    note.skyNote = 0
                 else:
                     note.skyNote = 0
             return True

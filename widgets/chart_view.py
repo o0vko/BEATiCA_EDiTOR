@@ -1918,9 +1918,6 @@ class ChartViewWidget(QWidget):
         """選択ノーツにスカイノーツを付ける（通常/ロングで同じ規則）"""
         with self.editing.editGroup():
             for note in list(self.editing.selectedNotes):
-                # ダメージノーツはスカイノーツを持てない
-                if note.flag == NoteFlag.damage:
-                    continue
                 # ロングノーツは始点だけがスカイノーツを持てる
                 longNote = self._longNoteOf(note)
                 if (
@@ -2988,8 +2985,9 @@ class ChartViewWidget(QWidget):
             EditMode.DAMAGE_NOTE,
         ):
             with self.editing.editGroup():
-                # スカイノーツなら解除
-                self.detachSkyNoteFromSelection()
+                # スカイノーツなら解除（ダメージはスカイを保持できる）
+                if mode != EditMode.DAMAGE_NOTE:
+                    self.detachSkyNoteFromSelection()
                 before = self.editing.captureState()
                 for note in self.editing.selectedNotes:
                     if mode == EditMode.TAP_NOTE:
@@ -4057,10 +4055,18 @@ class ChartViewWidget(QWidget):
                                 note, fallback=pixmap
                             )
                     elif isSkyNote:
-                        # スカイノーツもタップ/トレース/フリックで色分けする
-                        pixmap = self._skyPixmapForNote(
-                            note, fallback=self.tapNotePixMap
-                        )
+                        # スカイノーツもタップ/トレース/フリックで色分けする。
+                        # ダメージノーツは赤を優先する。
+                        if note.flag == NoteFlag.damage:
+                            pixmap = (
+                                self.damageNotePixMap
+                                if not self.damageNotePixMap.isNull()
+                                else self.tapNotePixMap
+                            )
+                        else:
+                            pixmap = self._skyPixmapForNote(
+                                note, fallback=self.tapNotePixMap
+                            )
                     elif note.flag == NoteFlag.damage:
                         pixmap = (
                             self.damageNotePixMap

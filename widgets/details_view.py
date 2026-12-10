@@ -711,6 +711,38 @@ class DetailsViewWidget(QWidget):
         self.difficultyType.setCurrentIndex(index)
         self.difficultyType.blockSignals(False)
 
+    @staticmethod
+    def _createIssueTitle(color: str) -> QLabel:
+        title = QLabel()
+        title.setWordWrap(True)
+        title.setTextFormat(Qt.TextFormat.PlainText)
+        title.setStyleSheet(f"color: {color}; font-weight: bold;")
+        title.setVisible(False)
+        return title
+
+    def _createIssueList(self) -> QListWidget:
+        widget = QListWidget()
+        widget.setSelectionMode(
+            QAbstractItemView.SelectionMode.SingleSelection
+        )
+        widget.setUniformItemSizes(True)
+        widget.setTextElideMode(Qt.TextElideMode.ElideRight)
+        widget.setStyleSheet("QListWidget::item { padding: 5px 2px; }")
+        widget.setHorizontalScrollBarPolicy(
+            Qt.ScrollBarPolicy.ScrollBarAlwaysOff
+        )
+        widget.setVerticalScrollBarPolicy(
+            Qt.ScrollBarPolicy.ScrollBarAlwaysOff
+        )
+        widget.setSizePolicy(
+            QSizePolicy.Policy.Preferred, QSizePolicy.Policy.Fixed
+        )
+        widget.setCursor(Qt.CursorShape.PointingHandCursor)
+        widget.itemClicked.connect(self._onIssueItemClicked)
+        widget.itemActivated.connect(self._onIssueItemClicked)
+        widget.setVisible(False)
+        return widget
+
     def setupStatsTab(self):
         layout = QVBoxLayout()
 
@@ -737,38 +769,15 @@ class DetailsViewWidget(QWidget):
         )
         layout.addWidget(self.statsTable)
 
-        self.statsOverlapTitle = QLabel()
-        self.statsOverlapTitle.setWordWrap(True)
-        self.statsOverlapTitle.setTextFormat(Qt.TextFormat.PlainText)
-        self.statsOverlapTitle.setStyleSheet(
-            "color: #ff8a80; font-weight: bold;"
-        )
-        self.statsOverlapTitle.setVisible(False)
+        self.statsOverlapTitle = self._createIssueTitle("#ff8a80")
         layout.addWidget(self.statsOverlapTitle)
-
-        self.statsOverlapList = QListWidget()
-        self.statsOverlapList.setSelectionMode(
-            QAbstractItemView.SelectionMode.SingleSelection
-        )
-        self.statsOverlapList.setUniformItemSizes(True)
-        self.statsOverlapList.setTextElideMode(Qt.TextElideMode.ElideRight)
-        self.statsOverlapList.setStyleSheet(
-            "QListWidget::item { padding: 5px 2px; }"
-        )
-        self.statsOverlapList.setHorizontalScrollBarPolicy(
-            Qt.ScrollBarPolicy.ScrollBarAlwaysOff
-        )
-        self.statsOverlapList.setVerticalScrollBarPolicy(
-            Qt.ScrollBarPolicy.ScrollBarAlwaysOff
-        )
-        self.statsOverlapList.setSizePolicy(
-            QSizePolicy.Policy.Preferred, QSizePolicy.Policy.Fixed
-        )
-        self.statsOverlapList.setCursor(Qt.CursorShape.PointingHandCursor)
-        self.statsOverlapList.itemClicked.connect(self._onOverlapItemClicked)
-        self.statsOverlapList.itemActivated.connect(self._onOverlapItemClicked)
-        self.statsOverlapList.setVisible(False)
+        self.statsOverlapList = self._createIssueList()
         layout.addWidget(self.statsOverlapList)
+
+        self.statsRegulationTitle = self._createIssueTitle("#ffb74d")
+        layout.addWidget(self.statsRegulationTitle)
+        self.statsRegulationList = self._createIssueList()
+        layout.addWidget(self.statsRegulationList)
 
         self.statsComboNote = QLabel(
             "コンボ: 通常ノーツ・ダメージ +1\n"
@@ -806,6 +815,7 @@ class DetailsViewWidget(QWidget):
             ("総ノーツ数", stats.total),
             ("コンボ", stats.combo),
             ("重なり警告", len(stats.overlaps)),
+            ("レギュレーション", len(stats.regulation_issues)),
         )
 
         self.statsTable.setRowCount(len(rows))
@@ -817,13 +827,19 @@ class DetailsViewWidget(QWidget):
             )
             isCombo = label == "コンボ"
             isOverlap = label == "重なり警告" and bool(stats.overlaps)
-            if isCombo or isOverlap:
+            isRegulation = (
+                label == "レギュレーション"
+                and bool(stats.regulation_issues)
+            )
+            if isCombo or isOverlap or isRegulation:
                 font = valueItem.font()
                 font.setBold(True)
                 valueItem.setFont(font)
                 labelItem.setFont(font)
             if isOverlap:
                 valueItem.setForeground(QColor("#ff8a80"))
+            elif isRegulation:
+                valueItem.setForeground(QColor("#ffb74d"))
             self.statsTable.setItem(row, 0, labelItem)
             self.statsTable.setItem(row, 1, valueItem)
 
@@ -835,54 +851,96 @@ class DetailsViewWidget(QWidget):
             + 2 * self.statsTable.frameWidth()
         )
 
-        overlaps = stats.overlaps
-        self.statsOverlapList.clear()
-        if not overlaps:
-            self.statsOverlapTitle.clear()
-            self.statsOverlapTitle.setVisible(False)
-            self.statsOverlapList.setVisible(False)
-            self.statsOverlapList.setFixedHeight(0)
-            return
-
-        self.statsOverlapTitle.setText(
-            f"ノーツが重なっている箇所があります（{len(overlaps)}箇所）"
-        )
-        self.statsOverlapTitle.setVisible(True)
-
         notesById = {note.id: note for note in self.editing.chart.notes}
-        maxItems = 20
-        for issue in overlaps[:maxItems]:
+        overlapItems = []
+        for issue in stats.overlaps:
             labelA = self._overlapNoteLabel(notesById.get(issue.noteA))
             labelB = self._overlapNoteLabel(notesById.get(issue.noteB))
-            item = QListWidgetItem(
-                f"拍 {issue.beat:.3f}: {labelA}と{labelB}が重なっています"
+            text = (
+                f"拍 {issue.beat:.3f}: {labelA}と{labelB}が"
+                "重なっています"
             )
-            item.setData(Qt.ItemDataRole.UserRole, issue.beat)
-            item.setToolTip(
+            tooltip = (
                 f"拍 {issue.beat:.3f}\n"
                 f"{labelA} "
-                f"[レーン {issue.laneA:.2f}〜{issue.laneA + issue.widthA:.2f}]\n"
+                f"[レーン {issue.laneA:.2f}〜"
+                f"{issue.laneA + issue.widthA:.2f}]\n"
                 f"{labelB} "
-                f"[レーン {issue.laneB:.2f}〜{issue.laneB + issue.widthB:.2f}]\n"
-                "クリックでこの拍へ移動"
+                f"[レーン {issue.laneB:.2f}〜"
+                f"{issue.laneB + issue.widthB:.2f}]"
             )
-            self.statsOverlapList.addItem(item)
-        if len(overlaps) > maxItems:
-            rest = QListWidgetItem(f"ほか {len(overlaps) - maxItems} 箇所")
-            rest.setFlags(Qt.ItemFlag.NoItemFlags)
-            self.statsOverlapList.addItem(rest)
-
-        self.statsOverlapList.setVisible(True)
-        rowHeight = self.statsOverlapList.sizeHintForRow(0)
-        if rowHeight <= 0:
-            rowHeight = self.statsOverlapList.fontMetrics().height() + 8
-        self.statsOverlapList.setFixedHeight(
-            rowHeight * self.statsOverlapList.count()
-            + 2 * self.statsOverlapList.frameWidth()
+            overlapItems.append((issue.beat, text, tooltip))
+        self._updateIssueList(
+            self.statsOverlapTitle,
+            self.statsOverlapList,
+            (
+                "ノーツが重なっている箇所があります"
+                f"（{len(stats.overlaps)}箇所）"
+            ),
+            overlapItems,
         )
 
-    def _onOverlapItemClicked(self, item: QListWidgetItem):
-        """重なり警告をクリックしたら、その拍へ移動する。"""
+        if self.editing.chart.difficultyType == Difficulty.LUNAR:
+            self.statsRegulationList.clear()
+            self.statsRegulationList.setVisible(False)
+            self.statsRegulationList.setFixedHeight(0)
+            self.statsRegulationTitle.setText(
+                "LUNAR: レギュレーション制限なし"
+            )
+            self.statsRegulationTitle.setVisible(True)
+        else:
+            regulationItems = [
+                (issue.beat, issue.message, issue.message)
+                for issue in stats.regulation_issues
+            ]
+            self._updateIssueList(
+                self.statsRegulationTitle,
+                self.statsRegulationList,
+                (
+                    "譜面レギュレーションに適合しない箇所があります"
+                    f"（{len(stats.regulation_issues)}箇所）"
+                ),
+                regulationItems,
+            )
+
+    def _updateIssueList(
+        self,
+        title: QLabel,
+        widget: QListWidget,
+        titleText: str,
+        items: list[tuple[float, str, str]],
+    ) -> None:
+        widget.clear()
+        if not items:
+            title.clear()
+            title.setVisible(False)
+            widget.setVisible(False)
+            widget.setFixedHeight(0)
+            return
+
+        title.setText(titleText)
+        title.setVisible(True)
+        maxItems = 20
+        for beat, text, tooltip in items[:maxItems]:
+            item = QListWidgetItem(text)
+            item.setData(Qt.ItemDataRole.UserRole, beat)
+            item.setToolTip(f"{tooltip}\nクリックでこの拍へ移動")
+            widget.addItem(item)
+        if len(items) > maxItems:
+            rest = QListWidgetItem(f"ほか {len(items) - maxItems} 箇所")
+            rest.setFlags(Qt.ItemFlag.NoItemFlags)
+            widget.addItem(rest)
+
+        widget.setVisible(True)
+        rowHeight = widget.sizeHintForRow(0)
+        if rowHeight <= 0:
+            rowHeight = widget.fontMetrics().height() + 8
+        widget.setFixedHeight(
+            rowHeight * widget.count() + 2 * widget.frameWidth()
+        )
+
+    def _onIssueItemClicked(self, item: QListWidgetItem):
+        """譜面チェックの項目をクリックしたら、その拍へ移動する。"""
         beat = item.data(Qt.ItemDataRole.UserRole)
         if beat is None:
             return
@@ -1276,10 +1334,7 @@ class DetailsViewWidget(QWidget):
 
         ロングノーツは始点だけがスカイノーツを持てる（終点・中継点に
         別途スカイノーツを付けることはできない）。通常ノーツは常に可。
-        ダメージノーツはスカイノーツを持てない。
         """
-        if note.flag == NoteFlag.damage:
-            return False
         ln = self._containingLongNote(note)
         if ln is None or not ln.steps:
             return True
@@ -1310,11 +1365,6 @@ class DetailsViewWidget(QWidget):
 
     def onDamageChanged(self, checked: bool):
         with self.editing.editGroup():
-            if checked and any(
-                self._noteHasSky(note) for note in self.editing.selectedNotes
-            ):
-                # スカイノーツ付きのノーツをダメージ化するときは先に外す
-                self.detachSkyNoteRequested.emit()
             before = self.editing.captureState()
             changed = False
             for note in self.editing.selectedNotes:

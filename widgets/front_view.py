@@ -67,6 +67,9 @@ class FrontViewWidget(QWidget):
         self.skyFlickTraceNotePixMap = QPixmap(
             Const.assetPath("images", "sky_flick_trace_note.png")
         )
+        self.damageNotePixMap = QPixmap(
+            Const.assetPath("images", "damage_note.png")
+        )
         # knot（スカイノーツの制御点）用テクスチャ。
         # ノーツ絵を引き伸ばすと通常ノーツに見えるため、専用のknot絵を貼る。
         # 専用画像が無い場合はタイムラインのコネクター絵で代用する。
@@ -724,6 +727,8 @@ class FrontViewWidget(QWidget):
 
     def _skyNotePixmapFor(self, note: Note) -> QPixmap:
         """スカイノーツの種類（タップ/トレース/フリック）に応じた絵を返す。"""
+        if note.flag == NoteFlag.damage and not self.damageNotePixMap.isNull():
+            return self.damageNotePixMap
         isTrace = note.flag == NoteFlag.trace
         isFlick = note.flickType != FlickType.none
 

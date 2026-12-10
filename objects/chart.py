@@ -10,7 +10,8 @@ class Difficulty(enum.Enum):
     NORMAL = 0  # 2本指易
     HARD = 1  # 2本指難
     MASTER = 2  # 多指
-    STELLAR = 4  # STELLAR譜面はカオスすぎる
+    STELLAR = 3  # 多指・高難易度
+    LUNAR = 4  # 譜面レギュレーション完全無視
 
 
 @dataclass(kw_only=True)
