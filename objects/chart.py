@@ -1,9 +1,28 @@
 import enum
+import re
 from dataclasses import dataclass, field
 from pathlib import Path
 
 from objects.note import Change, Layer, LongNote, Note, NoteFlag, SkyNote
 from objects.types import FixedInteger
+
+# エディタのプロジェクト形式バージョン（.beaproj の "version"）。
+# 本番バイナリ（.bea）の形式バージョンとは別。
+PROJECT_VERSION = 2
+
+# 譜面IDに使える文字。空文字は不可。
+# `.` はファイル名・パスで扱いが面倒なので禁止する。
+CHART_ID_PATTERN = r"[A-Za-z0-9_-]+"
+CHART_ID_MAX_LENGTH = 64
+_CHART_ID_RE = re.compile(CHART_ID_PATTERN)
+
+
+def isValidChartId(value: str) -> bool:
+    """譜面IDが [A-Za-z0-9_-]{1,64} を満たすか。"""
+    return (
+        1 <= len(value) <= CHART_ID_MAX_LENGTH
+        and _CHART_ID_RE.fullmatch(value) is not None
+    )
 
 
 class Difficulty(enum.Enum):
@@ -16,7 +35,10 @@ class Difficulty(enum.Enum):
 
 @dataclass(kw_only=True)
 class Chart:
-    version: int = 1
+    # プロジェクト形式（.beaproj）のバージョン。
+    version: int = PROJECT_VERSION
+    # 本番バイナリ（.bea）の形式バージョン。プロジェクト内に保存する。
+    formatVersion: int = 1
     id: str
     difficultyType: Difficulty
     difficulty: FixedInteger
@@ -43,12 +65,9 @@ def ensureLayers(chart: Chart) -> None:
     - 名前が空のレイヤーにはデフォルト名を割り当てる。
     - 空の changes のレイヤーには先頭にデフォルト変化を補う
       （空だと時間計算・描画が破綻するため）。
-
-    旧形式（イベントが chart.globalChanges に存在した）からの移行は、
-    読み込み側（serialize）で先頭レイヤーへ取り込んだ後にここへ来る。
     """
     if not chart.layers:
-        chart.layers.append(Layer(id=0, name="Default", skyNote=0, changes=[]))
+        chart.layers.append(Layer(id=0, name="Default", changes=[]))
 
     for layer in chart.layers:
         if not layer.name:
@@ -65,14 +84,23 @@ def ensureLayers(chart: Chart) -> None:
             )
 
 
+def normalizeSkyNotes(chart: Chart) -> None:
+    """スカイノーツのknotを拍順に並べる（重複は残す）。"""
+    for skyNote in chart.skyNotes:
+        skyNote.floatings.sort(key=lambda floating: floating.beat)
+
+
 def normalizeLongNotes(chart: Chart) -> None:
     """ロングノーツの steps を beat 昇順に直し、スカイノーツの紐付けを正規化する。
 
-    スカイノーツは「ロングノーツの始点ノーツのid」だけで識別する。終点や
-    中継点に付いているスカイノーツ（旧データや編集操作の名残）は始点へ
-    統合し、余分な SkyNote は取り除く。これにより、
-    「終点ノーツが通常ノーツとして描画される」「始点〜終点までスカイが
-    出ない」といった不整合をデータ側で防ぐ。
+    スカイノーツは「アンカーノーツのid」だけで識別する。ロングノーツの
+    アンカーは始点(steps[0])。終点や中継点に付いているスカイノーツ
+    （旧データや編集操作の名残）は始点へ統合し、余分な SkyNote は取り除く。
+    これにより、「終点ノーツが通常ノーツとして描画される」「始点〜終点まで
+    スカイが出ない」といった不整合をデータ側で防ぐ。
+
+    本バージョンでは Note.skyNote / LongNote.skyNote を持たないため、
+    紐付けは SkyNote.id とノーツIDの一致だけで表現する。
     """
     notesById = {note.id: note for note in chart.notes}
     # 他のロングノーツのアンカーが使っているスカイノーツid（横取り防止）
@@ -109,17 +137,12 @@ def normalizeLongNotes(chart: Chart) -> None:
         skyById = {sky.id: sky for sky in chart.skyNotes}
 
         # このロングノーツに紐づくスカイノーツを集める
-        # （始点のid / LongNote.skyNote / 終点・中継点に付いたもの）。
-        # LongNote.skyNote の 0 は「無し」を表す番兵なので候補にしない
-        # （ノーツ/スカイノーツのidに 0 が実在し得るため）。
-        # 他ロングノーツのアンカーidのスカイノーツも横取りしない。
+        # （始点/終点/中継点のidと一致するもの）。
+        # 他ロングノーツのアンカーidのスカイノーツは横取りしない。
         candidates: list[SkyNote] = []
         seen: set[int] = set()
-        skyIds = [anchorId, *steps[1:]]
-        if longNote.skyNote:
-            skyIds.append(longNote.skyNote)
-        for skyId in skyIds:
-            skyNote = skyById.get(skyId)
+        for stepId in steps:
+            skyNote = skyById.get(stepId)
             if skyNote is None or skyNote.id in seen:
                 continue
             if skyNote.id != anchorId and skyNote.id in anchors:
@@ -128,24 +151,19 @@ def normalizeLongNotes(chart: Chart) -> None:
             seen.add(skyNote.id)
 
         if not candidates:
-            longNote.skyNote = 0
-            for stepId in steps:
-                notesById[stepId].skyNote = 0
             continue
 
         # アンカーのスカイノーツを優先し、始点以外に付いていたスカイノーツは
         # 取り除く（終点・中継点に別のスカイノーツが残っていると、通常
         # ノーツとして描画されたり、knotが二重に見えたりするため）。
-        keep = candidates[0]
+        keep = next(
+            (skyNote for skyNote in candidates if skyNote.id == anchorId),
+            candidates[0],
+        )
+        dropIds = {skyNote.id for skyNote in candidates if skyNote is not keep}
         keep.id = anchorId
-        dropIds = {sky.id for sky in candidates if sky is not keep}
         chart.skyNotes[:] = [
-            sky for sky in chart.skyNotes if sky.id not in dropIds
+            skyNote for skyNote in chart.skyNotes if skyNote.id not in dropIds
         ]
 
-        longNote.skyNote = anchorId
-        # スカイノーツの識別子はアンカーノーツのidに揃える（通常ノーツと同じ規則）
-        notesById[anchorId].skyNote = anchorId
-        for stepId in steps[1:]:
-            notesById[stepId].skyNote = 0
-
+    normalizeSkyNotes(chart)

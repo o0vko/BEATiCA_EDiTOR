@@ -7,8 +7,16 @@ import struct
 import zipfile
 from pathlib import Path, PurePosixPath
 
-from objects.chart import Chart, Difficulty, ensureLayers, normalizeLongNotes
+from objects.chart import (
+    PROJECT_VERSION,
+    Chart,
+    Difficulty,
+    ensureLayers,
+    isValidChartId,
+    normalizeLongNotes,
+)
 from objects.note import (
+    SKY_CURVE_AUTO_VALUE,
     Change,
     CurveType,
     FlickType,
@@ -23,15 +31,12 @@ from objects.note import (
 from objects.types import FixedInteger
 
 # --- 本番バイナリ(.bea)のバージョン ---
-# 1: 初期（読み込み不可。id の長さを持たないため）
-# 2: id の長さを前置、スカイノーツの knot に lane/positionY それぞれの
-#    curveType を追加。イベントは globalChanges に保持。
-# 3: globalChanges セクションを廃止。イベントは各レイヤー(既定は Default=id0)
-#    の changes に保持。v2 以前は読み込み時に先頭レイヤーへ移行する。
-# 4: ノーツにロングノーツ中間点の種別(longNoteStep: normal/hidden/skip)を追加。
-# 5: ロングノーツ始点/終点の「なし」タイプ(NoteFlag.hidden)を追加。
+# 1: 現行形式。文字列長前置、レイヤーごとの changes、longNoteStep、
+#    NoteFlag.hidden、スカイノーツの knot 曲線を含む。
+#    Note.skyNote / LongNote.skyNote / Layer.skyNote は持たない
+#    （スカイノーツは SkyNote.id = アンカーノーツIDで識別する）。
 BEA_SIGNATURE = b"BEATiCA"
-BEA_VERSION = 5
+BEA_VERSION = 1
 
 # --- バンドル(.beaprojx) ---
 # 譜面JSONとBGMをZIPでまとめた、音源込みで持ち運べる形式。
@@ -58,6 +63,68 @@ def _fixed(d: dict) -> FixedInteger:
     return FixedInteger(major=d["major"], minor=d["minor"])
 
 
+def _validateChartId(chart_id: str) -> None:
+    """保存時に譜面IDを検証する。"""
+    if not isValidChartId(chart_id):
+        raise ValueError(
+            "譜面IDは英数字と _ - の1〜64文字にしてください（. は不可）"
+        )
+
+
+def _requireU8(value: int, name: str) -> None:
+    if not 0 <= value <= 0xFF:
+        raise ValueError(f"{name} は 0〜255 の範囲にしてください（値: {value}）")
+
+
+def _requireU16(value: int, name: str) -> None:
+    if not 0 <= value <= 0xFFFF:
+        raise ValueError(
+            f"{name} は 0〜65535 の範囲にしてください（値: {value}）"
+        )
+
+
+def _requireI16(value: int, name: str) -> None:
+    if not -0x8000 <= value <= 0x7FFF:
+        raise ValueError(
+            f"{name} は -32768〜32767 の範囲にしてください（値: {value}）"
+        )
+
+
+def _validateBinaryLimits(chart: Chart) -> None:
+    """v1 の縮小フィールドに収まるか検証する。"""
+    _requireU16(chart.difficulty.major, "難易度 major")
+    _requireU16(chart.difficulty.minor, "難易度 minor")
+
+    _requireU16(len(chart.notes), "ノーツ数")
+    for note in chart.notes:
+        _requireU16(note.id, "ノーツID")
+        _requireI16(note.layer, "ノーツのレイヤーID")
+
+    _requireU16(len(chart.longNotes), "ロングノーツ数")
+    for longNote in chart.longNotes:
+        _requireU16(longNote.id, "ロングノーツID")
+        _requireU16(len(longNote.steps), "ロングノーツのステップ数")
+        for step in longNote.steps:
+            _requireU16(step, "ロングノーツのステップID")
+
+    _requireU16(len(chart.skyNotes), "スカイノーツ数")
+    for skyNote in chart.skyNotes:
+        _requireU16(skyNote.id, "スカイノーツID")
+        _requireU16(len(skyNote.floatings), "knot数")
+
+    _requireU16(len(chart.layers), "レイヤー数")
+    for layer in chart.layers:
+        _requireU16(layer.id, "レイヤーID")
+        _requireU16(len(layer.changes), "変化数")
+        for change in layer.changes:
+            _requireU8(
+                change.timeSignature.major, "拍子の分子"
+            )
+            _requireU8(
+                change.timeSignature.minor, "拍子の分母"
+            )
+
+
 def _curveNameOrNull(value) -> CurveType | None:
     """旧データ(欠損)は None=自動として扱う"""
     if not value:
@@ -77,6 +144,7 @@ def chartToDict(chart: Chart) -> dict:
     normalizeLongNotes(chart)
     return {
         "version": chart.version,
+        "formatVersion": chart.formatVersion,
         "id": chart.id,
         "difficultyType": chart.difficultyType.name,
         "difficulty": _fixedDict(chart.difficulty),
@@ -92,13 +160,12 @@ def chartToDict(chart: Chart) -> dict:
                 "flickType": n.flickType.name,
                 "flag": n.flag.name,
                 "layer": n.layer,
-                "skyNote": n.skyNote,
                 "longNoteStep": n.longNoteStep.name,
             }
             for n in chart.notes
         ],
         "longNotes": [
-            {"id": ln.id, "skyNote": ln.skyNote, "steps": list(ln.steps)}
+            {"id": ln.id, "steps": list(ln.steps)}
             for ln in chart.longNotes
         ],
         "skyNotes": [
@@ -127,7 +194,6 @@ def chartToDict(chart: Chart) -> dict:
                 "name": layer.name,
                 "hidden": layer.hidden,
                 "locked": layer.locked,
-                "skyNote": layer.skyNote,
                 "changes": [
                     {
                         "beat": c.beat,
@@ -159,7 +225,6 @@ def chartFromDict(d: dict) -> Chart:
             name=layer.get("name", ""),
             hidden=layer.get("hidden", False),
             locked=layer.get("locked", False),
-            skyNote=layer["skyNote"],
             changes=[_changeFromDict(c) for c in layer["changes"]],
         )
         for layer in d.get("layers", [])
@@ -170,12 +235,15 @@ def chartFromDict(d: dict) -> Chart:
     legacy_changes = d.get("globalChanges")
     if legacy_changes:
         if not layers:
-            layers.append(Layer(id=0, skyNote=0, changes=[]))
+            layers.append(Layer(id=0, changes=[]))
         if not layers[0].changes:
             layers[0].changes = [_changeFromDict(c) for c in legacy_changes]
 
     chart = Chart(
-        version=d.get("version", 1),
+        # 旧プロジェクト(v1)を開いた場合も、保存時は新しいプロジェクト版に
+        # 揃える（プロジェクトファイルの version を 1 のまま残さない）。
+        version=max(int(d.get("version", 1)), PROJECT_VERSION),
+        formatVersion=int(d.get("formatVersion", BEA_VERSION)),
         id=d["id"],
         difficultyType=Difficulty[d["difficultyType"]],
         difficulty=_fixed(d["difficulty"]),
@@ -191,13 +259,12 @@ def chartFromDict(d: dict) -> Chart:
                 flickType=FlickType[n["flickType"]],
                 flag=NoteFlag[n["flag"]],
                 layer=n["layer"],
-                skyNote=n["skyNote"],
                 longNoteStep=LongNoteStepType[n.get("longNoteStep", "normal")],
             )
             for n in d.get("notes", [])
         ],
         longNotes=[
-            LongNote(id=ln["id"], skyNote=ln["skyNote"], steps=list(ln["steps"]))
+            LongNote(id=ln["id"], steps=list(ln["steps"]))
             for ln in d.get("longNotes", [])
         ],
         skyNotes=[
@@ -226,6 +293,7 @@ def chartFromDict(d: dict) -> Chart:
 
 
 def saveChart(chart: Chart, path: Path):
+    _validateChartId(chart.id)
     with open(path, "w", encoding="utf-8") as f:
         json.dump(chartToDict(chart), f, ensure_ascii=False, indent=2)
 
@@ -237,6 +305,7 @@ def loadChart(path: Path) -> Chart:
 
 # --- プロジェクトファイル（.beaproj: JSON, BGMパス保持） ---
 def saveProject(chart: Chart, path: Path, bgm_path: str | None = None):
+    _validateChartId(chart.id)
     d = chartToDict(chart)
     d["bgm"] = bgm_path or ""
     with open(path, "w", encoding="utf-8") as f:
@@ -282,6 +351,7 @@ def saveProjectBundle(
     音声は再圧縮せず ZIP_STORED で格納する（mp3/ogg等は既に圧縮済みで、
     モバイルでの保存時間を増やさないため）。
     """
+    _validateChartId(chart.id)
     audio_path: Path | None = None
     audio_entry = ""
     if bgm_path:
@@ -401,14 +471,14 @@ def saveBinary(chart: Chart, path: Path):
 
 
 def _writeStr(f, value: str) -> None:
-    data = value.encode("utf-8")
-    f.write(len(data).to_bytes(4, "little"))
+    data = value.encode("ascii")
+    f.write(len(data).to_bytes(1, "little"))
     f.write(data)
 
 
 def _readStr(f) -> str:
-    (size,) = struct.unpack("<I", f.read(4))
-    return f.read(size).decode("utf-8")
+    (size,) = struct.unpack("<B", f.read(1))
+    return f.read(size).decode("ascii")
 
 
 def _writeCurve(f, curve: CurveType) -> None:
@@ -424,71 +494,68 @@ def _readCurve(f) -> CurveType:
 
 
 def writeBinary(chart: Chart, path: Path) -> None:
-    """バージョン付きで .bea を書き出す（読み込み側は version で分岐する）"""
+    """v1 の .bea を書き出す。"""
+    _validateChartId(chart.id)
     # エクスポートも正規化された状態で書き出す
     normalizeLongNotes(chart)
+    _validateBinaryLimits(chart)
     with open(path, "wb") as f:
         f.write(BEA_SIGNATURE)
-        f.write(BEA_VERSION.to_bytes(4, "little"))
+        f.write(BEA_VERSION.to_bytes(2, "little"))
 
         _writeStr(f, chart.id)
-        f.write(chart.difficultyType.value.to_bytes(4, "little"))
-        f.write(chart.difficulty.major.to_bytes(4, "little"))
-        f.write(chart.difficulty.minor.to_bytes(4, "little"))
+        f.write(chart.difficultyType.value.to_bytes(1, "little"))
+        f.write(chart.difficulty.major.to_bytes(2, "little"))
+        f.write(chart.difficulty.minor.to_bytes(2, "little"))
         f.write(struct.pack("<f", chart.offset))
 
-        f.write(len(chart.notes).to_bytes(4, "little"))
+        f.write(len(chart.notes).to_bytes(2, "little"))
         for note in chart.notes:
             f.writelines(note.toBytes())
 
-        f.write(len(chart.longNotes).to_bytes(4, "little"))
+        f.write(len(chart.longNotes).to_bytes(2, "little"))
         for longNote in chart.longNotes:
             f.writelines(longNote.toBytes())
 
-        f.write(len(chart.skyNotes).to_bytes(4, "little"))
+        f.write(len(chart.skyNotes).to_bytes(2, "little"))
         for skyNote in chart.skyNotes:
             f.writelines(skyNote.toBytes())
 
-        f.write(len(chart.layers).to_bytes(4, "little"))
+        f.write(len(chart.layers).to_bytes(2, "little"))
         for layer in chart.layers:
             f.writelines(layer.toBytes())
 
 
 def readBinary(path: Path) -> Chart:
-    """バージョンを見て読み込み分岐する .bea ローダー"""
+    """v1 の .bea を読み込む。
+
+    旧 v2〜v5 はサポートしない。v1 は文字列長前置・レイヤーごとの changes・
+    longNoteStep・NoteFlag.hidden・スカイknot曲線を含む現行レイアウト。
+    """
     with open(path, "rb") as f:
         signature = f.read(len(BEA_SIGNATURE))
         if signature != BEA_SIGNATURE:
             raise BeaVersionError(f"{path.name}: 対応する譜面ファイルではありません")
-        (version,) = struct.unpack("<I", f.read(4))
-
-        if version > BEA_VERSION:
+        (version,) = struct.unpack("<H", f.read(2))
+        if version != BEA_VERSION:
             raise BeaVersionError(
-                f"{path.name}: 新しいバージョン(v{version})の譜面です。"
-                f"このアプリ(v{BEA_VERSION})では開けません"
-            )
-        if version < 2:
-            raise BeaVersionError(
-                f"{path.name}: バージョン1の譜面は読み込めません。"
-                "再エクスポートしてください"
+                f"{path.name}: 対応していない譜面バージョン(v{version})です。"
+                f"このアプリは v{BEA_VERSION} のみ対応しています"
             )
 
         chart_id = _readStr(f)
-        (difficulty_type,) = struct.unpack("<I", f.read(4))
-        major, minor = struct.unpack("<II", f.read(8))
+        (difficulty_type,) = struct.unpack("<B", f.read(1))
+        major, minor = struct.unpack("<HH", f.read(4))
         (offset,) = struct.unpack("<f", f.read(4))
 
-        (note_count,) = struct.unpack("<I", f.read(4))
+        (note_count,) = struct.unpack("<H", f.read(2))
         notes = []
         for _ in range(note_count):
-            note_id, beat, lane, width = struct.unpack("<Ifff", f.read(16))
-            curve_raw, flick_raw, flag_raw, layer, sky_note = struct.unpack(
-                "<IIIiI", f.read(20)
+            note_id, beat, lane, width = struct.unpack("<Hfff", f.read(14))
+            curve_raw, flick_raw, flag_raw, layer = struct.unpack(
+                "<BBBh", f.read(5)
             )
-            if version >= 4:
-                (step_raw,) = struct.unpack("<I", f.read(4))
-            else:
-                step_raw = 0
+            (step_raw,) = struct.unpack("<B", f.read(1))
             notes.append(
                 Note(
                     id=note_id,
@@ -499,65 +566,51 @@ def readBinary(path: Path) -> Chart:
                     flickType=_flickFromValue(flick_raw),
                     flag=_flagFromValue(flag_raw),
                     layer=layer,
-                    skyNote=sky_note,
                     longNoteStep=_longNoteStepFromValue(step_raw),
                 )
             )
 
-        (long_count,) = struct.unpack("<I", f.read(4))
+        (long_count,) = struct.unpack("<H", f.read(2))
         long_notes = []
         for _ in range(long_count):
-            long_id, sky_note, step_count = struct.unpack("<III", f.read(12))
-            steps = list(struct.unpack(f"<{step_count}I", f.read(4 * step_count)))
-            long_notes.append(LongNote(id=long_id, skyNote=sky_note, steps=steps))
+            long_id, step_count = struct.unpack("<HH", f.read(4))
+            steps = list(struct.unpack(f"<{step_count}H", f.read(2 * step_count)))
+            long_notes.append(LongNote(id=long_id, steps=steps))
 
-        (sky_count,) = struct.unpack("<I", f.read(4))
+        (sky_count,) = struct.unpack("<H", f.read(2))
         sky_notes = []
         for _ in range(sky_count):
-            sky_id, floating_count = struct.unpack("<II", f.read(8))
+            sky_id, floating_count = struct.unpack("<HH", f.read(4))
             floatings = []
             for _ in range(floating_count):
                 beat, lane, position_y = struct.unpack("<fff", f.read(12))
-                lane_curve, position_curve = struct.unpack("<II", f.read(8))
+                lane_curve, position_curve = struct.unpack("<BB", f.read(2))
                 floatings.append(
                     SkyNoteFloating(
                         beat=beat,
                         lane=lane,
                         positionY=position_y,
-                        laneCurveType=_curveFromValue(lane_curve),
-                        positionYCurveType=_curveFromValue(position_curve),
+                        laneCurveType=_skyCurveFromValue(lane_curve),
+                        positionYCurveType=_skyCurveFromValue(position_curve),
                     )
                 )
             sky_notes.append(SkyNote(id=sky_id, floatings=floatings))
 
-        (layer_count,) = struct.unpack("<I", f.read(4))
+        (layer_count,) = struct.unpack("<H", f.read(2))
         layers = []
         for _ in range(layer_count):
-            layer_id, layer_sky = struct.unpack("<II", f.read(8))
-            (change_count,) = struct.unpack("<I", f.read(4))
+            layer_id, change_count = struct.unpack("<HH", f.read(4))
             changes = [_readChange(f) for _ in range(change_count)]
-            layers.append(Layer(id=layer_id, skyNote=layer_sky, changes=changes))
-
-        # v2 以前は末尾に globalChanges セクションがある。読み込んで先頭
-        # レイヤー（Default）へ移行する（v3 以降はセクション自体が無い）。
-        legacy_changes = []
-        if version <= 2:
-            (global_count,) = struct.unpack("<I", f.read(4))
-            legacy_changes = [_readChange(f) for _ in range(global_count)]
+            layers.append(Layer(id=layer_id, changes=changes))
 
     try:
         difficulty = Difficulty(difficulty_type)
     except ValueError as e:
         raise BeaVersionError(f"{path.name}: 未知の難易度タイプです") from e
 
-    if legacy_changes:
-        if not layers:
-            layers.append(Layer(id=0, skyNote=0, changes=[]))
-        if not layers[0].changes:
-            layers[0].changes = legacy_changes
-
     chart = Chart(
-        version=version,
+        version=PROJECT_VERSION,
+        formatVersion=BEA_VERSION,
         id=chart_id,
         difficultyType=difficulty,
         difficulty=FixedInteger(major=major, minor=minor),
@@ -573,7 +626,7 @@ def readBinary(path: Path) -> Chart:
 
 
 def _readChange(f) -> Change:
-    beat, bpm, major, minor, speed = struct.unpack("<ffIIf", f.read(20))
+    beat, bpm, major, minor, speed = struct.unpack("<ffBBf", f.read(14))
     return Change(
         beat=beat,
         bpm=bpm,
@@ -587,6 +640,13 @@ def _curveFromValue(value: int) -> CurveType:
         return CurveType(value)
     except ValueError:
         return CurveType.linear
+
+
+def _skyCurveFromValue(value: int) -> CurveType | None:
+    """knot の曲線値を読む。5 は「自動」(None) を表す。"""
+    if value == SKY_CURVE_AUTO_VALUE:
+        return None
+    return _curveFromValue(value)
 
 
 def _flickFromValue(value: int) -> FlickType:

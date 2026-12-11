@@ -1,5 +1,5 @@
-from PySide6.QtCore import Qt, Signal
-from PySide6.QtGui import QColor
+from PySide6.QtCore import QRegularExpression, Qt, Signal
+from PySide6.QtGui import QColor, QRegularExpressionValidator
 from PySide6.QtWidgets import (
     QAbstractItemView,
     QCheckBox,
@@ -29,7 +29,12 @@ from PySide6.QtWidgets import (
 
 from etc import constants as Const
 from objects import presets as Presets
-from objects.chart import Difficulty
+from objects.chart import (
+    CHART_ID_MAX_LENGTH,
+    CHART_ID_PATTERN,
+    Difficulty,
+    isValidChartId,
+)
 from objects.edit import EditingChart
 from objects.note import CurveType, FlickType, LongNoteStepType, NoteFlag
 from objects.stats import calculateStatistics
@@ -618,7 +623,14 @@ class DetailsViewWidget(QWidget):
 
         songIdLabel = QLabel("楽曲ID")
         self.songId = QLineEdit(text=self.editing.chart.id)
+        self.songId.setMaxLength(CHART_ID_MAX_LENGTH)
+        self.songId.setValidator(
+            QRegularExpressionValidator(
+                QRegularExpression(CHART_ID_PATTERN), self.songId
+            )
+        )
         self.songId.textChanged.connect(self.onSongIdChanged)
+        self.songId.editingFinished.connect(self.onSongIdEditingFinished)
 
         difficultyTypeLabel = QLabel("難易度タイプ")
         self.difficultyType = QComboBox()
@@ -1443,10 +1455,18 @@ class DetailsViewWidget(QWidget):
         self.chartChanged.emit()
 
     def onSongIdChanged(self, value: str):
+        # 入力途中の空文字・不正値では譜面側を更新しない
+        if not isValidChartId(value):
+            return
         before = self.editing.captureState()
         self.editing.chart.id = value
         self.editing.recordStateChange(before)
         self.chartChanged.emit()
+
+    def onSongIdEditingFinished(self):
+        # 空文字のままフォーカスを外したら、最後の有効なIDへ戻す
+        if not isValidChartId(self.songId.text()):
+            self.songId.setText(self.editing.chart.id)
 
     def onDifficultyTypeChanged(self, index: int):
         before = self.editing.captureState()

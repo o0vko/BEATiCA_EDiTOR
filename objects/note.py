@@ -31,6 +31,11 @@ class CurveType(enum.Enum):
     easeOutIn = 4
 
 
+# knot の laneCurveType / positionYCurveType 専用の「自動」値。
+# ノーツ本体の curveType は 0〜4 のみで、5 は使いません。
+SKY_CURVE_AUTO_VALUE = 5
+
+
 class LongNoteStepType(enum.Enum):
     """ロングノーツの中間点（コネクター）の種類（MMWのEditHoldStepType相当）。
 
@@ -55,8 +60,8 @@ class Change:
         return [
             struct.pack("<f", self.beat),
             struct.pack("<f", self.bpm),
-            self.timeSignature.major.to_bytes(4, "little"),
-            self.timeSignature.minor.to_bytes(4, "little"),
+            self.timeSignature.major.to_bytes(1, "little"),
+            self.timeSignature.minor.to_bytes(1, "little"),
             struct.pack("<f", self.speedRate),
         ]
 
@@ -64,7 +69,6 @@ class Change:
 @dataclass(kw_only=True)
 class Layer:
     id: int
-    skyNote: int
     changes: list[Change]
     # エディタ用の表示名（.beaproj にのみ保存。本番バイナリには含めない）
     name: str = ""
@@ -74,9 +78,8 @@ class Layer:
 
     def toBytes(self) -> list[bytes]:
         return [
-            self.id.to_bytes(4, "little"),
-            self.skyNote.to_bytes(4, "little"),
-            len(self.changes).to_bytes(length=4, byteorder="little"),
+            self.id.to_bytes(2, "little"),
+            len(self.changes).to_bytes(length=2, byteorder="little"),
             *[data for changes in self.changes for data in changes.toBytes()],
         ]
 
@@ -84,15 +87,13 @@ class Layer:
 @dataclass(kw_only=True)
 class LongNote:
     id: int
-    skyNote: int
     steps: list[int]  # 途中のノーツID（開始・終了ノーツも含む全てのノーツID）
 
     def toBytes(self) -> list[bytes]:
         return [
-            self.id.to_bytes(4, "little"),
-            self.skyNote.to_bytes(4, "little"),
-            len(self.steps).to_bytes(4, "little"),
-        ] + [step.to_bytes(4, "little") for step in self.steps]
+            self.id.to_bytes(2, "little"),
+            len(self.steps).to_bytes(2, "little"),
+        ] + [step.to_bytes(2, "little") for step in self.steps]
 
 
 @dataclass(kw_only=True)
@@ -106,14 +107,21 @@ class SkyNoteFloating:
     positionYCurveType: CurveType | None = None
 
     def toBytes(self) -> list[bytes]:
-        # 保存時は自動(None)を linear に解決して書き出すため、
-        # 新バージョンで保存したファイルにフォールバックは残らない
+        # None（自動）は knot 専用の 5 として保存し、.bea でも自動を保持する。
         return [
             struct.pack("<f", self.beat),
             struct.pack("<f", self.lane),
             struct.pack("<f", self.positionY),
-            (self.laneCurveType or CurveType.linear).value.to_bytes(4, "little"),
-            (self.positionYCurveType or CurveType.linear).value.to_bytes(4, "little"),
+            (
+                SKY_CURVE_AUTO_VALUE
+                if self.laneCurveType is None
+                else self.laneCurveType.value
+            ).to_bytes(1, "little"),
+            (
+                SKY_CURVE_AUTO_VALUE
+                if self.positionYCurveType is None
+                else self.positionYCurveType.value
+            ).to_bytes(1, "little"),
         ]
 
 
@@ -124,8 +132,8 @@ class SkyNote:
 
     def toBytes(self) -> list[bytes]:
         return [
-            self.id.to_bytes(4, "little"),
-            len(self.floatings).to_bytes(4, "little"),
+            self.id.to_bytes(2, "little"),
+            len(self.floatings).to_bytes(2, "little"),
             *[data for floating in self.floatings for data in floating.toBytes()],
         ]
 
@@ -140,20 +148,18 @@ class Note:
     flickType: FlickType
     flag: NoteFlag
     layer: int
-    skyNote: int
     # ロングノーツの中間点のみ意味を持つ（通常/不可視/無視）
     longNoteStep: LongNoteStepType = LongNoteStepType.normal
 
     def toBytes(self) -> list[bytes]:
         return [
-            self.id.to_bytes(4, "little"),
+            self.id.to_bytes(2, "little"),
             struct.pack("<f", self.beat),
             struct.pack("<f", self.lane),
             struct.pack("<f", self.width),
-            self.curveType.value.to_bytes(4, "little"),
-            self.flickType.value.to_bytes(4, "little"),
-            self.flag.value.to_bytes(4, "little"),
-            self.layer.to_bytes(4, "little"),
-            self.skyNote.to_bytes(4, "little"),
-            self.longNoteStep.value.to_bytes(4, "little"),
+            self.curveType.value.to_bytes(1, "little"),
+            self.flickType.value.to_bytes(1, "little"),
+            self.flag.value.to_bytes(1, "little"),
+            self.layer.to_bytes(2, "little", signed=True),
+            self.longNoteStep.value.to_bytes(1, "little"),
         ]

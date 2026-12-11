@@ -425,7 +425,6 @@ def _detectSkyRegulationIssues(
     skyIdCounts: dict[int, int] = {}
     for skyNote in chart.skyNotes:
         skyIdCounts[skyNote.id] = skyIdCounts.get(skyNote.id, 0) + 1
-    skyIdSet = set(skyIdCounts)
 
     longNoteByStep: dict[int, LongNote] = {}
     for longNote in chart.longNotes:
@@ -487,42 +486,6 @@ def _detectSkyRegulationIssues(
                         ),
                     )
                 )
-
-            if longNote is None:
-                if anchor.skyNote != skyNote.id:
-                    issues.append(
-                        RegulationIssue(
-                            kind="sky_link",
-                            beat=beat,
-                            message=(
-                                f"拍 {beat:.3f}: スカイノーツの紐付けが"
-                                "一致しません"
-                            ),
-                        )
-                    )
-            elif skyNote.id == longNote.steps[0]:
-                if longNote.skyNote != skyNote.id:
-                    issues.append(
-                        RegulationIssue(
-                            kind="sky_link",
-                            beat=beat,
-                            message=(
-                                f"拍 {beat:.3f}: ロングノーツと"
-                                "スカイノーツの紐付けが一致しません"
-                            ),
-                        )
-                    )
-                if anchor.skyNote != skyNote.id:
-                    issues.append(
-                        RegulationIssue(
-                            kind="sky_link",
-                            beat=beat,
-                            message=(
-                                f"拍 {beat:.3f}: アンカーノーツと"
-                                "スカイノーツの紐付けが一致しません"
-                            ),
-                        )
-                    )
 
         beats = [floating.beat for floating in skyNote.floatings]
         if not beats:
@@ -595,14 +558,16 @@ def _detectSkyRegulationIssues(
                         for stepId in longNote.steps
                         if stepId in notesById
                     ]
-                    startBeat = min(note.beat for note in stepNotes)
-                    endBeat = max(note.beat for note in stepNotes)
+                    endBeat = max(
+                        (note.beat for note in stepNotes),
+                        default=anchor.beat,
+                    )
                 else:
-                    startBeat = anchor.beat
                     endBeat = anchor.beat
+                endBeat = max(0.0, endBeat)
                 for index, floating in enumerate(skyNote.floatings):
                     if (
-                        floating.beat < startBeat - _BEAT_EPSILON
+                        floating.beat < -_BEAT_EPSILON
                         or floating.beat > endBeat + _BEAT_EPSILON
                     ):
                         issues.append(
@@ -611,8 +576,8 @@ def _detectSkyRegulationIssues(
                                 beat=floating.beat,
                                 message=(
                                     f"拍 {floating.beat:.3f}: "
-                                    "スカイノーツがアンカーノーツの"
-                                    f"時間範囲外です（knot #{index}）"
+                                    "スカイノーツが時間範囲外です"
+                                    f"（knot #{index}: 0〜{endBeat:.3f}）"
                                 ),
                             )
                         )
@@ -639,74 +604,6 @@ def _detectSkyRegulationIssues(
                         ),
                     )
                 )
-
-    for note in chart.notes:
-        longNote = longNoteByStep.get(note.id)
-        if (
-            longNote is not None
-            and longNote.steps
-            and note.id != longNote.steps[0]
-            and note.skyNote
-        ):
-            issues.append(
-                RegulationIssue(
-                    kind="sky_link",
-                    beat=note.beat,
-                    message=(
-                        f"拍 {note.beat:.3f}: ロングノーツの終点/中間点に"
-                        "スカイノーツの紐付けがあります"
-                    ),
-                )
-            )
-        if note.skyNote and note.skyNote not in skyIdSet:
-            issues.append(
-                RegulationIssue(
-                    kind="sky_link",
-                    beat=note.beat,
-                    message=(
-                        f"拍 {note.beat:.3f}: スカイノーツの紐付け先が"
-                        "見つかりません"
-                    ),
-                )
-            )
-    for longNote in chart.longNotes:
-        if longNote.skyNote and longNote.skyNote not in skyIdSet:
-            anchor = next(
-                (
-                    notesById[stepId]
-                    for stepId in longNote.steps
-                    if stepId in notesById
-                ),
-                None,
-            )
-            beat = anchor.beat if anchor is not None else 0.0
-            issues.append(
-                RegulationIssue(
-                    kind="sky_link",
-                    beat=beat,
-                    message=(
-                        f"拍 {beat:.3f}: ロングノーツのスカイノーツ"
-                        "紐付け先が見つかりません"
-                    ),
-                )
-            )
-        elif (
-            longNote.skyNote
-            and longNote.steps
-            and longNote.skyNote != longNote.steps[0]
-        ):
-            anchor = notesById.get(longNote.steps[0])
-            beat = anchor.beat if anchor is not None else 0.0
-            issues.append(
-                RegulationIssue(
-                    kind="sky_link",
-                    beat=beat,
-                    message=(
-                        f"拍 {beat:.3f}: ロングノーツのスカイノーツ"
-                        "紐付けが始点と一致しません"
-                    ),
-                )
-            )
 
     return issues
 

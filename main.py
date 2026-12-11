@@ -39,7 +39,7 @@ from PySide6.QtWidgets import (
 from etc import constants as Const
 from objects import presets as Presets
 from objects.audio_engine import AudioEngine
-from objects.chart import Chart, Difficulty
+from objects.chart import Chart, Difficulty, isValidChartId
 from objects.edit import EditingChart, EditMode
 from objects.note import Change, Layer
 from objects.serialize import (
@@ -122,7 +122,6 @@ class MainWindow(QMainWindow):
                                 timeSignature=FixedInteger(major=4, minor=4),
                             )
                         ],
-                        skyNote=0,
                     )
                 ],
             )
@@ -811,6 +810,9 @@ class MainWindow(QMainWindow):
             self.autosaveTimer.start(interval * 1000)
 
     def autosave(self):
+        # 譜面IDが未入力・不正な間はオートセーブしない
+        if not isValidChartId(self.editing.chart.id):
+            return
         folder = writableDataDir() / "autosaves"
         folder.mkdir(parents=True, exist_ok=True)
         stamp = datetime.now().strftime("%Y%m%d_%H%M%S")

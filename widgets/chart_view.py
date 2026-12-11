@@ -1750,7 +1750,6 @@ class ChartViewWidget(QWidget):
                     flickType=flick,
                     flag=flag,
                     layer=self.editing.activeLayerId,
-                    skyNote=0,
                 ),
             )
         )
@@ -1787,7 +1786,6 @@ class ChartViewWidget(QWidget):
             flickType=FlickType.none,
             flag=NoteFlag.none,
             layer=self.editing.activeLayerId,
-            skyNote=newId,  # ノーツidとスカイノーツidを一致させる
         )
 
         self._pushAction(
@@ -1892,7 +1890,7 @@ class ChartViewWidget(QWidget):
             self.editing.chart.notes.sort(key=lambda n: n.beat)
 
     def _clampSkyKnotsAfterDrag(self):
-        """アンカーノーツのドラッグで本体がknotより前に来たらknotをクランプする。"""
+        """アンカーノーツのドラッグでknotが範囲外になったらクランプする。"""
         seen: set[int] = set()
         changed = False
         for note in self.editing.chart.notes:
@@ -1902,11 +1900,12 @@ class ChartViewWidget(QWidget):
             if skyNote is None or skyNote.id in seen:
                 continue
             seen.add(skyNote.id)
-            backBeat = self._skyBodyBackBeat(note)
+            frontBeat, backBeat = self._skyBodyBeatRange(note)
             noteChanged = False
             for floating in skyNote.floatings:
-                if floating.beat > backBeat:
-                    floating.beat = backBeat
+                clamped = max(frontBeat, min(floating.beat, backBeat))
+                if abs(floating.beat - clamped) > 1e-9:
+                    floating.beat = clamped
                     noteChanged = True
             if noteChanged:
                 skyNote.floatings.sort(key=lambda f: f.beat)
@@ -1926,7 +1925,7 @@ class ChartViewWidget(QWidget):
                     and note.id != longNote.steps[0]
                 ):
                     continue
-                # ロングノーツは本体にスカイノーツが付くため、note.skyNote ではなく
+                # ロングノーツは本体にスカイノーツが付くため、
                 # 所属ロングノーツの状態で判定する
                 if self._isSkyNote(note):
                     continue
@@ -1936,7 +1935,6 @@ class ChartViewWidget(QWidget):
                         type="sky_place",
                         data=skyNote,
                         note=note,
-                        longNote=longNote,
                     )
                 )
         self.noteSelectionChanged.emit()
@@ -1962,7 +1960,6 @@ class ChartViewWidget(QWidget):
                         type="sky_remove",
                         data=skyNote,
                         note=note,
-                        longNote=longNote,
                     )
                 )
         self.noteSelectionChanged.emit()
@@ -2020,6 +2017,14 @@ class ChartViewWidget(QWidget):
         anchor = self._skyAnchorNote(note)
         return anchor.beat, anchor.lane + anchor.width / 2
 
+    def _skyBodyFrontBeat(self, note: Note) -> float:
+        """スカイノーツの本体前端のbeat（knotはこれより前に置けない）。
+
+        譜面開始（beat 0）を下限にする。通常ノーツはアンカー拍まで、
+        ロングノーツは終点拍までが上限。
+        """
+        return 0.0
+
     def _skyBodyBackBeat(self, note: Note) -> float:
         """スカイノーツの本体最後端のbeat（knotはこれより後ろに置けない）。
 
@@ -2035,6 +2040,10 @@ class ChartViewWidget(QWidget):
                 return end.beat
         return note.beat
 
+    def _skyBodyBeatRange(self, note: Note) -> tuple[float, float]:
+        front = self._skyBodyFrontBeat(note)
+        return front, max(front, self._skyBodyBackBeat(note))
+
     def addKnot(self):
         """選択スカイノーツにknotを追加（中央レーン・次のビートスナップ位置）"""
         note, skyNote = self.editing.selectedSkyNote()
@@ -2043,20 +2052,19 @@ class ChartViewWidget(QWidget):
 
         anchorBeat, anchorLane = self._skyAnchor(note)
         step = self._beatSnapStep()
-        # knotは本体最後端より後ろ（大きいbeat）には置けない
-        backBeat = self._skyBodyBackBeat(note)
+        frontBeat, backBeat = self._skyBodyBeatRange(note)
 
         if skyNote.floatings:
             # 既存のどのknotとも被らない「次のスナップ位置」へ進める
             beat = max(f.beat for f in skyNote.floatings) + step
             beat = self.snapBeat(beat)
-            beat = min(beat, backBeat)
+            beat = max(frontBeat, min(beat, backBeat))
             # 上限クランプ後に既存knotと被る位置なら追加しない
             if any(abs(f.beat - beat) < 1e-6 for f in skyNote.floatings):
                 return
         else:
             beat = self.snapBeat(anchorBeat)
-            beat = min(beat, backBeat)
+            beat = max(frontBeat, min(beat, backBeat))
 
         # knot の lane はレーン境界の座標（0..LANE_COUNT）なので、
         # 一番右の境界線（_maxLane()+1）まで置ける。
@@ -2086,10 +2094,9 @@ class ChartViewWidget(QWidget):
         if skyNote is None:
             return False
 
-        # knotは本体最後端より後ろ（大きいbeat）には置けない
-        backBeat = self._skyBodyBackBeat(note)
-        if beat > backBeat + 1e-6:
-            beat = backBeat
+        # knotは譜面開始から本体最後端まで
+        frontBeat, backBeat = self._skyBodyBeatRange(note)
+        beat = max(frontBeat, min(beat, backBeat))
         if any(
             abs(f.beat - beat) < 1e-6 and abs(f.lane - lane) < 1e-6
             for f in skyNote.floatings
@@ -2178,8 +2185,9 @@ class ChartViewWidget(QWidget):
             return
 
         floating = skyNote.floatings[index]
-        # knotは本体最後端より後ろには置けない
-        floating.beat = min(beat, self._skyBodyBackBeat(note))
+        # knotは譜面開始から本体最後端まで
+        frontBeat, backBeat = self._skyBodyBeatRange(note)
+        floating.beat = max(frontBeat, min(beat, backBeat))
         # knotのlaneはレーン境界の座標なので右端の線（+1）まで置ける
         floating.lane = max(
             self._minLane(), min(self._maxLane() + 1, lane)
@@ -2416,9 +2424,9 @@ class ChartViewWidget(QWidget):
                 )
                 rawBeat = self.getBeatFromYPoint(event.pos().y())
                 knot.beat = rawBeat if noSnap else self.snapBeat(rawBeat)
-                # knotは本体最後端より後ろ（大きいbeat）には置けない
-                backBeat = self._skyBodyBackBeat(note)
-                knot.beat = min(knot.beat, backBeat)
+                # knotは譜面開始から本体最後端まで
+                frontBeat, backBeat = self._skyBodyBeatRange(note)
+                knot.beat = max(frontBeat, min(knot.beat, backBeat))
                 rawLane = self.getLaneFromXPoint(event.pos().x())
                 lane = rawLane if noSnap else self.snapLane(rawLane)
                 # knot の lane はレーン境界の座標なので、一番右の線
@@ -3102,7 +3110,6 @@ class ChartViewWidget(QWidget):
                     flickType=item["flickType"],
                     flag=item["flag"],
                     layer=self.editing.activeLayerId,
-                    skyNote=0,
                 )
                 self._pushAction(NoteAction(type="note_place", data=note))
                 newIds.append(newId)
@@ -3371,7 +3378,6 @@ class ChartViewWidget(QWidget):
             flickType=FlickType.none,
             flag=NoteFlag.longNote,
             layer=self.editing.activeLayerId,
-            skyNote=0,
         )
         startId = self.editing.nextNoteId
         self.editing.nextNoteId += 1
@@ -3386,7 +3392,6 @@ class ChartViewWidget(QWidget):
             flickType=FlickType.none,
             flag=NoteFlag.longNote,
             layer=self.editing.activeLayerId,
-            skyNote=0,
         )
         endId = self.editing.nextNoteId
         self.editing.nextNoteId += 1
@@ -3394,7 +3399,6 @@ class ChartViewWidget(QWidget):
         # LongNote 作成（始点・終点のノーツIDのみ保持）
         longNote = LongNote(
             id=self.editing.nextNoteId,
-            skyNote=0,
             steps=[startId, endId],
         )
         self.editing.nextNoteId += 1
@@ -3552,8 +3556,7 @@ class ChartViewWidget(QWidget):
                 flickType=FlickType.none,
                 flag=NoteFlag.longNote,
                 layer=self.editing.activeLayerId,
-                skyNote=0,
-            )
+                )
             newNoteId = self.editing.nextNoteId
             self.editing.nextNoteId += 1
 

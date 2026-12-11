@@ -32,6 +32,30 @@ ActionType = Literal[
 ]
 
 
+def _copyFloating(floating: SkyNoteFloating) -> SkyNoteFloating:
+    """knot を値コピーする（Undo 用に実体を共有しない）。"""
+    return SkyNoteFloating(
+        beat=floating.beat,
+        lane=floating.lane,
+        positionY=floating.positionY,
+        laneCurveType=floating.laneCurveType,
+        positionYCurveType=floating.positionYCurveType,
+    )
+
+
+def _copyFloatings(floatings: list[SkyNoteFloating]) -> list[SkyNoteFloating]:
+    return [_copyFloating(floating) for floating in floatings]
+
+
+def _defaultFloating(note: Note) -> SkyNoteFloating:
+    """knot が空になった側へ補う既定 knot（始点中央・Y=0）。"""
+    return SkyNoteFloating(
+        beat=note.beat,
+        lane=note.lane + note.width / 2,
+        positionY=0.0,
+    )
+
+
 @dataclass(kw_only=True)
 class Action:
     type: ActionType
@@ -84,6 +108,9 @@ class LongNoteSplitAction(Action):
     newNotes: 新設したノーツ（[前半の終点, 後半の始点]）
     removedNote: 分割に使用した中継点ノーツ（削除される）
     skyNote: 元ロングノーツに紐づくスカイノーツ（あれば）
+    originalFloatings: 分割前の skyNote.floatings（undo 用）
+    firstHalfFloatings: 分割後の前半の knot 列（redo 用）
+    newSkyNote: 後半に新設するスカイノーツ（あれば）
     """
 
     data: LongNote
@@ -93,6 +120,9 @@ class LongNoteSplitAction(Action):
     newNotes: list[Note]
     removedNote: Note
     skyNote: SkyNote | None = None
+    originalFloatings: list[SkyNoteFloating] | None = None
+    firstHalfFloatings: list[SkyNoteFloating] | None = None
+    newSkyNote: SkyNote | None = None
 
 
 @dataclass(kw_only=True)
@@ -105,7 +135,12 @@ class LongNoteConnectAction(Action):
     removedLongNote: 連結で削除される後半のロングノーツ
     removedNotes: 削除されるノーツ（[前半の終点, 後半の始点]）
     newNotes: 新設する中継点ノーツ（[前半終点位置, 後半始点位置]）
-    skyNote: 後半ロングノーツに紐づくスカイノーツ（あれば）
+    earlierSkyNote: 前半ロングノーツのスカイノーツ（あれば）
+    earlierOriginalFloatings: 連結前の前半スカイの knot 列（undo 用）
+    mergedFloatings: 連結後の前半スカイの knot 列（redo 用）
+    laterSkyNote: 後半ロングノーツのスカイノーツ（あれば）
+    laterSkyOriginalId: 後半スカイの元の id（undo 用）
+    removeLaterSky: redo で後半スカイを削除するか
     """
 
     data: LongNote
@@ -114,7 +149,12 @@ class LongNoteConnectAction(Action):
     removedLongNote: LongNote
     removedNotes: list[Note]
     newNotes: list[Note]
-    skyNote: SkyNote | None = None
+    earlierSkyNote: SkyNote | None = None
+    earlierOriginalFloatings: list[SkyNoteFloating] | None = None
+    mergedFloatings: list[SkyNoteFloating] | None = None
+    laterSkyNote: SkyNote | None = None
+    laterSkyOriginalId: int | None = None
+    removeLaterSky: bool = False
 
 
 @dataclass(kw_only=True)
@@ -123,8 +163,6 @@ class SkyNoteAction(Action):
 
     data: SkyNote
     note: Note
-    # ロングノーツの場合はLongNote.skyNoteを更新する
-    longNote: LongNote | None = None
 
 
 class EditMode(Enum):
@@ -249,7 +287,7 @@ class EditingChart:
                     speedRate=1.0,
                 )
             )
-        layer = Layer(id=new_id, name=name, skyNote=0, changes=changes)
+        layer = Layer(id=new_id, name=name, changes=changes)
         self.chart.layers.append(layer)
         self.activeLayerId = new_id
         return layer
@@ -283,22 +321,15 @@ class EditingChart:
         """ロングノーツに紐づくSkyNoteを返す。
 
         スカイノーツは常に「アンカーノーツのid」で識別する（通常ノーツと同じ
-        規則）。ロングノーツのアンカーは始点(steps[0])。LongNote.skyNote は
-        旧形式との互換用に保持するが、判定には使わない。
+        規則）。ロングノーツのアンカーは始点(steps[0])。
         """
-        candidateIds = []
-        if longNote.steps:
-            candidateIds.append(longNote.steps[0])
-        if longNote.skyNote:
-            candidateIds.append(longNote.skyNote)
-        for skyId in candidateIds:
-            skyNote = next(
-                (s for s in self.chart.skyNotes if s.id == skyId),
-                None,
-            )
-            if skyNote is not None:
-                return skyNote
-        return None
+        if not longNote.steps:
+            return None
+        anchorId = longNote.steps[0]
+        return next(
+            (s for s in self.chart.skyNotes if s.id == anchorId),
+            None,
+        )
 
     def splitLongNoteAt(self, note: Note) -> list[Note] | None:
         """ロングノーツの中継点ノーツでロングノーツを2つに分割する。
@@ -337,7 +368,6 @@ class EditingChart:
             flickType=FlickType.none,
             flag=NoteFlag.longNote,
             layer=startNote.layer,
-            skyNote=0,
         )
 
         # 分割位置に「後半の始点」ノーツを新設（中継点から先の曲線を踏襲）
@@ -352,13 +382,11 @@ class EditingChart:
             flickType=FlickType.none,
             flag=NoteFlag.longNote,
             layer=startNote.layer,
-            skyNote=0,
         )
 
         # 後半のロングノーツを新設（始点は新設、以降は元の中継点以降のステップ）
         newLongNote = LongNote(
             id=self.nextNoteId,
-            skyNote=0,
             steps=[newStartId] + originalSteps[pos + 1 :],
         )
         self.nextNoteId += 1
@@ -366,7 +394,35 @@ class EditingChart:
         # 前半は元のロングノーツを短くして終点を新設ノーツに差し替える
         firstHalfSteps = originalSteps[:pos] + [newEndId]
 
+        # スカイノーツは拍で前半・後半に分配する。分割拍の knot は
+        # 両方にコピーする（同拍重複はレギュレーションで警告）。
         skyNote = self.longNoteSkyNote(longNote)
+        originalFloatings = None
+        firstHalfFloatings = None
+        newSkyNote = None
+        if skyNote is not None:
+            originalFloatings = _copyFloatings(skyNote.floatings)
+            firstHalfFloatings = [
+                _copyFloating(floating)
+                for floating in skyNote.floatings
+                if floating.beat <= note.beat + 1e-6
+            ]
+            secondHalfFloatings = [
+                _copyFloating(floating)
+                for floating in skyNote.floatings
+                if floating.beat >= note.beat - 1e-6
+            ]
+            if not firstHalfFloatings:
+                firstHalfFloatings = [_defaultFloating(startNote)]
+            if not secondHalfFloatings:
+                secondHalfFloatings = [_defaultFloating(newStartNote)]
+            firstHalfFloatings.sort(key=lambda floating: floating.beat)
+            secondHalfFloatings.sort(key=lambda floating: floating.beat)
+            newSkyNote = SkyNote(
+                id=newStartId,
+                floatings=secondHalfFloatings,
+            )
+
         self.pushAction(
             LongNoteSplitAction(
                 type="long_note_split",
@@ -377,6 +433,9 @@ class EditingChart:
                 newNotes=[newEndNote, newStartNote],
                 removedNote=note,
                 skyNote=skyNote,
+                originalFloatings=originalFloatings,
+                firstHalfFloatings=firstHalfFloatings,
+                newSkyNote=newSkyNote,
             )
         )
         return [newEndNote, newStartNote]
@@ -451,7 +510,6 @@ class EditingChart:
             flickType=FlickType.none,
             flag=NoteFlag.longNote,
             layer=earlierStart.layer,
-            skyNote=0,
         )
 
         # 後半の始点位置に新設する中継点（後半始点の曲線・種類を踏襲）
@@ -466,7 +524,6 @@ class EditingChart:
             flickType=FlickType.none,
             flag=NoteFlag.longNote,
             layer=earlierStart.layer,
-            skyNote=0,
             longNoteStep=startNote.longNoteStep,
         )
 
@@ -479,7 +536,34 @@ class EditingChart:
         beatById[newMid2Id] = newMid2.beat
         mergedSteps.sort(key=lambda i: beatById[i])
 
+        # スカイノーツの引き継ぎ。
+        # - 両方にある: 後半の knot を前半へマージし、後半スカイを削除
+        # - 後半だけにある: 前半の始点IDへ付け替えて引き継ぐ
+        # - 前半だけにある: そのまま
+        earlierSkyNote = self.longNoteSkyNote(earlierHold)
         laterSkyNote = self.longNoteSkyNote(laterHold)
+        earlierOriginalFloatings = (
+            _copyFloatings(earlierSkyNote.floatings)
+            if earlierSkyNote is not None
+            else None
+        )
+        mergedFloatings = None
+        laterSkyOriginalId = None
+        removeLaterSky = False
+        if (
+            earlierSkyNote is not None
+            and laterSkyNote is not None
+            and laterSkyNote is not earlierSkyNote
+        ):
+            mergedFloatings = _copyFloatings(
+                [*earlierSkyNote.floatings, *laterSkyNote.floatings]
+            )
+            mergedFloatings.sort(key=lambda floating: floating.beat)
+            laterSkyOriginalId = laterSkyNote.id
+            removeLaterSky = True
+        elif earlierSkyNote is None and laterSkyNote is not None:
+            laterSkyOriginalId = laterSkyNote.id
+
         self.pushAction(
             LongNoteConnectAction(
                 type="long_note_connect",
@@ -489,7 +573,12 @@ class EditingChart:
                 removedLongNote=laterHold,
                 removedNotes=[endNote, startNote],
                 newNotes=[newMid1, newMid2],
-                skyNote=laterSkyNote,
+                earlierSkyNote=earlierSkyNote,
+                earlierOriginalFloatings=earlierOriginalFloatings,
+                mergedFloatings=mergedFloatings,
+                laterSkyNote=laterSkyNote,
+                laterSkyOriginalId=laterSkyOriginalId,
+                removeLaterSky=removeLaterSky,
             )
         )
         return [newMid1, newMid2]
@@ -548,16 +637,12 @@ class EditingChart:
                     note.flickType,
                     note.flag,
                     note.layer,
-                    note.skyNote,
                     note.longNoteStep,
                 )
                 for note in self.chart.notes
             },
             longNotes={
-                longNote.id: (
-                    longNote.skyNote,
-                    tuple(longNote.steps),
-                )
+                longNote.id: (tuple(longNote.steps),)
                 for longNote in self.chart.longNotes
             },
             skyNotes={
@@ -866,6 +951,19 @@ class EditingChart:
                 for note in action.newNotes:
                     if all(n.id != note.id for n in self.chart.notes):
                         self.chart.notes.append(note)
+                if action.skyNote is not None:
+                    if action.firstHalfFloatings is not None:
+                        action.skyNote.floatings[:] = _copyFloatings(
+                            action.firstHalfFloatings
+                        )
+                    if all(
+                        s.id != action.skyNote.id for s in self.chart.skyNotes
+                    ):
+                        self.chart.skyNotes.append(action.skyNote)
+                if action.newSkyNote is not None and all(
+                    s.id != action.newSkyNote.id for s in self.chart.skyNotes
+                ):
+                    self.chart.skyNotes.append(action.newSkyNote)
             else:
                 longNote.steps[:] = list(action.originalSteps)
                 self.chart.longNotes[:] = [
@@ -876,6 +974,20 @@ class EditingChart:
                 ]
                 if all(n.id != action.removedNote.id for n in self.chart.notes):
                     self.chart.notes.append(action.removedNote)
+                if action.skyNote is not None:
+                    if action.originalFloatings is not None:
+                        action.skyNote.floatings[:] = _copyFloatings(
+                            action.originalFloatings
+                        )
+                    if all(
+                        s.id != action.skyNote.id for s in self.chart.skyNotes
+                    ):
+                        self.chart.skyNotes.append(action.skyNote)
+                if action.newSkyNote is not None:
+                    self.chart.skyNotes[:] = [
+                        s for s in self.chart.skyNotes
+                        if s.id != action.newSkyNote.id
+                    ]
             self.chart.notes.sort(key=lambda n: n.beat)
             return True
         if isinstance(action, LongNoteConnectAction):
@@ -895,10 +1007,22 @@ class EditingChart:
                 for note in action.newNotes:
                     if all(n.id != note.id for n in self.chart.notes):
                         self.chart.notes.append(note)
-                if action.skyNote is not None:
-                    self.chart.skyNotes[:] = [
-                        s for s in self.chart.skyNotes if s.id != action.skyNote.id
-                    ]
+                if (
+                    action.earlierSkyNote is not None
+                    and action.mergedFloatings is not None
+                ):
+                    action.earlierSkyNote.floatings[:] = _copyFloatings(
+                        action.mergedFloatings
+                    )
+                if action.laterSkyNote is not None:
+                    if action.removeLaterSky:
+                        self.chart.skyNotes[:] = [
+                            s for s in self.chart.skyNotes
+                            if s.id != action.laterSkyNote.id
+                        ]
+                    else:
+                        # 後半だけにあったスカイを前半の始点IDへ付け替える
+                        action.laterSkyNote.id = longNote.steps[0]
             else:
                 longNote.steps[:] = list(action.originalSteps)
                 if all(ln.id != removedLongNote.id for ln in self.chart.longNotes):
@@ -909,38 +1033,34 @@ class EditingChart:
                 self.chart.notes[:] = [
                     n for n in self.chart.notes if n.id not in newNoteIds
                 ]
-                if action.skyNote is not None and all(
-                    s.id != action.skyNote.id for s in self.chart.skyNotes
+                if (
+                    action.earlierSkyNote is not None
+                    and action.earlierOriginalFloatings is not None
                 ):
-                    self.chart.skyNotes.append(action.skyNote)
+                    action.earlierSkyNote.floatings[:] = _copyFloatings(
+                        action.earlierOriginalFloatings
+                    )
+                if action.laterSkyNote is not None:
+                    if action.laterSkyOriginalId is not None:
+                        action.laterSkyNote.id = action.laterSkyOriginalId
+                    if action.removeLaterSky and all(
+                        s.id != action.laterSkyNote.id for s in self.chart.skyNotes
+                    ):
+                        self.chart.skyNotes.append(action.laterSkyNote)
             self.chart.notes.sort(key=lambda n: n.beat)
             return True
         if isinstance(action, SkyNoteAction):
             skyNote = action.data
-            note = action.note
-            longNote = action.longNote
-
             doAdd = (action.type == "sky_place" and redo) or (
                 action.type == "sky_remove" and not redo
             )
-
             if doAdd:
                 if all(s.id != skyNote.id for s in self.chart.skyNotes):
                     self.chart.skyNotes.append(skyNote)
-                if longNote is not None:
-                    longNote.skyNote = skyNote.id
-                    note.skyNote = skyNote.id
-                else:
-                    note.skyNote = skyNote.id
             else:
                 self.chart.skyNotes[:] = [
                     s for s in self.chart.skyNotes if s.id != skyNote.id
                 ]
-                if longNote is not None:
-                    longNote.skyNote = 0
-                    note.skyNote = 0
-                else:
-                    note.skyNote = 0
             return True
         return False
 
@@ -959,7 +1079,6 @@ class EditingChart:
                 note.flickType,
                 note.flag,
                 note.layer,
-                note.skyNote,
                 note.longNoteStep,
             ) = values
         self.chart.notes.sort(key=lambda note: note.beat)
@@ -967,7 +1086,7 @@ class EditingChart:
         for longNote in self.chart.longNotes:
             saved = state.longNotes.get(longNote.id)
             if saved is not None:
-                longNote.skyNote, steps = saved
+                (steps,) = saved
                 longNote.steps[:] = list(steps)
 
         for skyNote in self.chart.skyNotes:
