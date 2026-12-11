@@ -92,8 +92,8 @@ def _requireI16(value: int, name: str) -> None:
 
 def _validateBinaryLimits(chart: Chart) -> None:
     """v1 の縮小フィールドに収まるか検証する。"""
-    _requireU16(chart.difficulty.major, "難易度 major")
-    _requireU16(chart.difficulty.minor, "難易度 minor")
+    _requireU8(chart.difficulty.major, "難易度 major")
+    _requireU8(chart.difficulty.minor, "難易度 minor")
 
     _requireU16(len(chart.notes), "ノーツ数")
     for note in chart.notes:
@@ -505,8 +505,8 @@ def writeBinary(chart: Chart, path: Path) -> None:
 
         _writeStr(f, chart.id)
         f.write(chart.difficultyType.value.to_bytes(1, "little"))
-        f.write(chart.difficulty.major.to_bytes(2, "little"))
-        f.write(chart.difficulty.minor.to_bytes(2, "little"))
+        f.write(chart.difficulty.major.to_bytes(1, "little"))
+        f.write(chart.difficulty.minor.to_bytes(1, "little"))
         f.write(struct.pack("<f", chart.offset))
 
         f.write(len(chart.notes).to_bytes(2, "little"))
@@ -545,7 +545,7 @@ def readBinary(path: Path) -> Chart:
 
         chart_id = _readStr(f)
         (difficulty_type,) = struct.unpack("<B", f.read(1))
-        major, minor = struct.unpack("<HH", f.read(4))
+        major, minor = struct.unpack("<BB", f.read(2))
         (offset,) = struct.unpack("<f", f.read(4))
 
         (note_count,) = struct.unpack("<H", f.read(2))

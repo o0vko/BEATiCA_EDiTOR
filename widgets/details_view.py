@@ -642,11 +642,11 @@ class DetailsViewWidget(QWidget):
         self.difficulty = QHBoxLayout()
 
         self.difficultyMajor = QSpinBox()
-        self.difficultyMajor.setRange(0, 999)
+        self.difficultyMajor.setRange(0, 255)
         self.difficultyMajor.setKeyboardTracking(False)
         self.difficultyMajor.setValue(self.editing.chart.difficulty.major)
         self.difficultyMinor = QSpinBox()
-        self.difficultyMinor.setRange(1, 999)
+        self.difficultyMinor.setRange(1, 255)
         self.difficultyMinor.setKeyboardTracking(False)
         self.difficultyMinor.setValue(self.editing.chart.difficulty.minor)
 

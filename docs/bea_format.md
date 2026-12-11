@@ -50,8 +50,8 @@ BEATiCA EDiTOR が読み書きする本番用譜面ファイル（`.bea`）の�
 | 9 | 1 | `uint8` | `idLength` | 譜面 ID の ASCII バイト長（1〜64） |
 | 10 | `idLength` | ASCII | `id` | 譜面 ID（`[A-Za-z0-9_-]+`） |
 | 可変 | 1 | `uint8` | `difficultyType` | 難易度タイプ（後述） |
-| 可変 | 2 | `uint16` | `difficultyMajor` | 難易度の major（0〜65535） |
-| 可変 | 2 | `uint16` | `difficultyMinor` | 難易度の minor（0〜65535） |
+| 可変 | 1 | `uint8` | `difficultyMajor` | 難易度の major（0〜255） |
+| 可変 | 1 | `uint8` | `difficultyMinor` | 難易度の minor（0〜255） |
 | 可変 | 4 | `float32` | `offset` | 音源オフセット（ミリ秒） |
 
 - `id` は `.beaproj` でも同じ制限です。
@@ -270,7 +270,7 @@ BEATiCA EDiTOR が読み書きする本番用譜面ファイル（`.bea`）の�
 | スカイノーツの knot 数 | 65535 |
 | レイヤーの変化数 | 65535 |
 | ノーツのレイヤー ID | -32768〜32767 |
-| 難易度 major / minor | 65535 |
+| 難易度 major / minor | 255 |
 | 拍子の分子 / 分母 | 255 |
 
 書き出し時に範囲外の値がある場合は `ValueError` になります。
@@ -293,8 +293,8 @@ write_u16(1)
 
 write_string_ascii(chart.id)  # uint8 length + ASCII
 write_u8(chart.difficultyType.value)
-write_u16(chart.difficulty.major)
-write_u16(chart.difficulty.minor)
+write_u8(chart.difficulty.major)
+write_u8(chart.difficulty.minor)
 write_f32(chart.offset)
 
 write_u16(len(chart.notes))
@@ -321,6 +321,7 @@ for layer in chart.layers:
 - `version` は `ReadUInt16()`、`idLength` は `ReadByte()` です。
 - ID は `ReadBytes(idLength)` + `Encoding.ASCII` で読みます。
   `^[A-Za-z0-9_-]{1,64}$` で検証してください。
+- `difficultyType` と `difficultyMajor` / `difficultyMinor` は `ReadByte()` です。
 - ノーツの `layer` は `ReadInt16()` です。
 - 列挙値（`curveType` / `flickType` / `flag` / `longNoteStep` / knot 曲線）は
   `ReadByte()` です。
