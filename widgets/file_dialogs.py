@@ -59,8 +59,11 @@ class FileDialogController(QObject):
         nameFilter: str,
         suggested: str = "",
         directory: str = "",
+        defaultSuffix: str = "",
     ):
         # suggested が空のときは directory を初期ディレクトリにする
         dialog = QFileDialog(parent, caption, suggested or directory, nameFilter)
         dialog.setFileMode(QFileDialog.FileMode.AnyFile)
+        if defaultSuffix:
+            dialog.setDefaultSuffix(defaultSuffix.lstrip("."))
         self._start(dialog, QFileDialog.AcceptMode.AcceptSave)

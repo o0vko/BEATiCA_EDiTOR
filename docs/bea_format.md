@@ -8,7 +8,8 @@ BEATiCA EDiTOR が読み書きする本番用譜面ファイル（`.bea`）の�
 - 実装: `objects/serialize.py`（`writeBinary` / `readBinary`）、`objects/note.py`
 
 > `.bea` は本番用のバイナリ形式です。BGM パスやエディタ専用の情報は含みません。
-> エディタの保存形式は `.beaproj`（JSON）および `.beaprojx`（ZIP バンドル）です。
+> エディタの保存形式は `.beaproj`（JSON）および `.beaprojx`（ZIP バンドル）で、
+> どちらも直接開いて上書き保存できます。
 > ロングノーツとスカイノーツの詳細は [sky_notes.md](sky_notes.md) を参照してください。
 
 ---

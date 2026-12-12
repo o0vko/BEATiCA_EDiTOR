@@ -61,6 +61,11 @@ ICON_SIZES = {"small": 20, "medium": 32, "large": 48}
 RECENT_PROJECTS_KEY = "recent/projects"
 MAX_RECENT_PROJECTS = 10
 
+# エディタのプロジェクト形式。.beaprojx も .beaproj と同じく
+# 「開いてそのまま上書き保存できるプロジェクト」として扱う。
+PROJECT_SUFFIXES = (".beaproj", ".beaprojx")
+PROJECT_FILTER = "BEATiCA Project (*.beaproj *.beaprojx)"
+
 # p4a sets ANDROID_PRIVATE (and getandroidapkpath) inside the APK.
 IS_ANDROID = "ANDROID_PRIVATE" in os.environ or hasattr(sys, "getandroidapkpath")
 # PySide6 の iOS ビルドでは sys.platform が "ios" になる
@@ -146,6 +151,7 @@ class MainWindow(QMainWindow):
         self._savedFingerprint = self._chartFingerprint()
         # 非同期ファイルダイアログ
         self._pendingFileAction: str | None = None
+        self._saveAsBundle = False
         self._closeAfterSave = False
         self.fileDialogs = FileDialogController(self)
         self.fileDialogs.chosen.connect(self._onFileChosen)
@@ -177,7 +183,15 @@ class MainWindow(QMainWindow):
         saveProjectAsAction.triggered.connect(self.saveProjectAs)
         fileMenu.addAction(saveProjectAsAction)
 
-        loadProjectAction = QAction("プロジェクトを開く (.beaproj)", self)
+        saveProjectBundleAsAction = QAction(
+            "名前をつけて保存 (.beaprojx)", self
+        )
+        saveProjectBundleAsAction.triggered.connect(self.saveProjectBundleAs)
+        fileMenu.addAction(saveProjectBundleAsAction)
+
+        loadProjectAction = QAction(
+            "プロジェクトを開く (.beaproj / .beaprojx)", self
+        )
         loadProjectAction.setShortcut("Ctrl+O")
         loadProjectAction.triggered.connect(self.loadProject)
         fileMenu.addAction(loadProjectAction)
@@ -192,7 +206,9 @@ class MainWindow(QMainWindow):
         importBeaAction = QAction("BEATiCA譜面 (.bea)", self)
         importBeaAction.triggered.connect(self.importBinary)
         importMenu.addAction(importBeaAction)
-        importBundleAction = QAction("BEATiCAバンドル (.beaprojx)", self)
+        importBundleAction = QAction(
+            "BEATiCAバンドル (.beaprojx) を開く", self
+        )
         importBundleAction.triggered.connect(self.importBundle)
         importMenu.addAction(importBundleAction)
 
@@ -406,20 +422,27 @@ class MainWindow(QMainWindow):
             directory=str(writableDataDir()),
         )
 
-    def _startSaveProject(self):
+    def _startSaveProject(self, bundle: bool = False):
         self._pendingFileAction = "saveProject"
+        self._saveAsBundle = bundle
         base = writableDataDir()
-        suggested = (
-            str(self.currentProjectPath)
-            if self.currentProjectPath
-            else str(base / "untitled.beaproj")
+        suffix = ".beaprojx" if bundle else ".beaproj"
+        if self.currentProjectPath:
+            suggested = str(self.currentProjectPath.with_suffix(suffix))
+        else:
+            suggested = str(base / f"untitled{suffix}")
+        name_filter = (
+            "BEATiCA Project Bundle (*.beaprojx)"
+            if bundle
+            else "BEATiCA Project (*.beaproj)"
         )
         self.fileDialogs.saveFile(
             self,
             "プロジェクトを保存",
-            "BEATiCA Project (*.beaproj)",
+            name_filter,
             suggested,
             directory=str(base),
+            defaultSuffix=suffix,
         )
 
     def _startLoadProject(self):
@@ -427,7 +450,7 @@ class MainWindow(QMainWindow):
         self.fileDialogs.openFile(
             self,
             "プロジェクトを開く",
-            "BEATiCA Project (*.beaproj)",
+            PROJECT_FILTER,
             directory=str(writableDataDir()),
         )
 
@@ -444,7 +467,7 @@ class MainWindow(QMainWindow):
         self._pendingFileAction = "importBundle"
         self.fileDialogs.openFile(
             self,
-            "BEATiCAバンドルをインポート",
+            "BEATiCAバンドルを開く",
             "BEATiCA Bundle (*.beaprojx)",
             directory=str(writableDataDir()),
         )
@@ -457,6 +480,7 @@ class MainWindow(QMainWindow):
             "BEATiCA Chart (*.bea)",
             str(writableDataDir() / "chart.bea"),
             directory=str(writableDataDir()),
+            defaultSuffix="bea",
         )
 
     def _startExportBundle(self):
@@ -472,6 +496,7 @@ class MainWindow(QMainWindow):
             "BEATiCA Bundle (*.beaprojx)",
             suggested,
             directory=str(base),
+            defaultSuffix="beaprojx",
         )
 
     def importAudio(self):
@@ -497,30 +522,13 @@ class MainWindow(QMainWindow):
         self.markSaved()
 
     def _importBundleFile(self, path: str):
-        """音声込みバンドル(.beaprojx)をインポートする。
+        """音声込みバンドル(.beaprojx)をプロジェクトとして開く。
 
-        .beaprojxは「プロジェクト」ではなく、譜面＋音声をまとめた
-        バンドルとして扱う。読み込み後は未保存の譜面になり、
-        保存する場合は通常の.beaprojとして保存する。
+        以前の「インポート」メニューとの互換用。.beaprojx は保存先を持つ
+        プロジェクトとして扱うため、読み込み後に保存すると同じ .beaprojx に
+        上書きされる。
         """
-        local = self._ensureLocalFile(path)
-        import_dir = writableDataDir() / "imports"
-        stamp = datetime.now().strftime("%Y%m%d_%H%M%S_%f")
-        extract_dir = import_dir / f"{stamp}_{Path(local).stem}"
-        chart, bgm = loadProjectBundle(Path(local), extract_dir)
-        self.editing.loadChart(chart)
-        self.currentProjectPath = None
-        if bgm:
-            self.bgmPath = bgm
-            self.player.setSource(QUrl.fromLocalFile(bgm))
-        else:
-            self.bgmPath = None
-            self.player.setSource(QUrl())
-        self._refreshAllTimelineViews()
-        for tab in self.timelineTabs:
-            tab.canvas.seekToChartStart()
-        # インポート直後の状態を保存済み基準にする（編集後は終了確認が出る）
-        self.markSaved()
+        self._loadProjectFile(path)
 
     def _exportBundleTo(self, path: Path) -> bool:
         try:
@@ -543,9 +551,16 @@ class MainWindow(QMainWindow):
         self._startExportBundle()
 
     def _saveProjectTo(self, path: Path) -> bool:
-        """指定パスへ保存し、保存済み状態にする。失敗したら False を返す。"""
+        """指定パスへ保存し、保存済み状態にする。失敗したら False を返す。
+
+        .beaprojx は音声を同梱する ZIP バンドルとして保存し、.beaproj は
+        音声パスを持つ JSON プロジェクトとして保存する。
+        """
         try:
-            saveProject(self.editing.chart, path, self.bgmPath)
+            if path.suffix.lower() == ".beaprojx":
+                saveProjectBundle(self.editing.chart, path, self.bgmPath)
+            else:
+                saveProject(self.editing.chart, path, self.bgmPath)
         except Exception as e:  # noqa: BLE001
             diagnostics.log(
                 f"[saveProject failed] path={path}\n" + traceback.format_exc()
@@ -578,8 +593,12 @@ class MainWindow(QMainWindow):
         self.saveProjectAs()
 
     def saveProjectAs(self):
-        """「名前をつけて保存」: 常に保存先を尋ねる。"""
-        self._startSaveProject()
+        """「名前をつけて保存 (.beaproj)」: JSONプロジェクトとして保存。"""
+        self._startSaveProject(bundle=False)
+
+    def saveProjectBundleAs(self):
+        """「名前をつけて保存 (.beaprojx)」: 音声込みバンドルとして保存。"""
+        self._startSaveProject(bundle=True)
 
     def loadProject(self):
         self._startLoadProject()
@@ -612,9 +631,6 @@ class MainWindow(QMainWindow):
         for path in paths:
             if not path:
                 continue
-            # .beaprojxはバンドルでありプロジェクトではないので履歴に含めない
-            if path.lower().endswith(".beaprojx"):
-                continue
             key = self._recentPathKey(path)
             if key in seen:
                 continue
@@ -632,7 +648,7 @@ class MainWindow(QMainWindow):
 
     def _rememberRecentProject(self, path: str | Path):
         text = str(path)
-        if not text or text.lower().endswith(".beaprojx"):
+        if not text:
             return
         key = self._recentPathKey(text)
         self.recentProjectPaths = [
@@ -687,18 +703,31 @@ class MainWindow(QMainWindow):
         if self.recentProjectPaths:
             clearAction.triggered.connect(self._clearRecentProjects)
 
+    def _loadProjectBundleAt(self, local: str) -> tuple[Chart, str]:
+        """ローカルの .beaprojx を読み込み、音声を imports/ に展開する。"""
+        import_dir = writableDataDir() / "imports"
+        stamp = datetime.now().strftime("%Y%m%d_%H%M%S_%f")
+        extract_dir = import_dir / f"{stamp}_{Path(local).stem}"
+        return loadProjectBundle(Path(local), extract_dir)
+
     def _loadProjectFile(self, path: str | Path):
-        """プロジェクトを読み込み、最近開いた譜面へ登録する。"""
+        """プロジェクト（.beaproj / .beaprojx）を読み込み、履歴へ登録する。"""
         local = self._ensureLocalFile(str(path))
-        chart, bgm = loadProject(Path(local))
+        local_path = Path(local)
+        if local_path.suffix.lower() == ".beaprojx":
+            chart, bgm = self._loadProjectBundleAt(local)
+            local_bgm = bgm
+        else:
+            chart, bgm = loadProject(local_path)
+            local_bgm = self._ensureLocalFile(bgm) if bgm else ""
         self.editing.loadChart(chart)
-        self.currentProjectPath = Path(local)
-        if bgm:
-            local_bgm = self._ensureLocalFile(bgm)
+        self.currentProjectPath = local_path
+        if local_bgm:
             self.bgmPath = local_bgm
             self.player.setSource(QUrl.fromLocalFile(local_bgm))
         else:
             self.bgmPath = None
+            self.player.setSource(QUrl())
         self._refreshAllTimelineViews()
         # 読み込み後は1小節の1拍目（スナップ位置）へ移動する
         for tab in self.timelineTabs:
@@ -741,9 +770,21 @@ class MainWindow(QMainWindow):
 
     def _onFileRejected(self):
         self._pendingFileAction = None
+        self._saveAsBundle = False
         if self._closeAfterSave:
             # 保存されなかったので終了は中止
             self._closeAfterSave = False
+
+    @staticmethod
+    def _projectPathWithSuffix(path: str | Path, suffix: str) -> Path:
+        """保存先にプロジェクト拡張子を付ける（既存の別拡張子は置換）。"""
+        target = Path(path)
+        current = target.suffix.lower()
+        if current == suffix:
+            return target
+        if current in PROJECT_SUFFIXES:
+            return target.with_suffix(suffix)
+        return target.with_name(target.name + suffix)
 
     def _onFileChosen(self, path: str):
         action = self._pendingFileAction
@@ -763,12 +804,10 @@ class MainWindow(QMainWindow):
                 self.player.setSource(QUrl.fromLocalFile(local))
                 self.chartAreaCanvas.syncWidth()
             elif action == "saveProject":
-                target = (
-                    path
-                    if path.lower().endswith(".beaproj")
-                    else f"{path}.beaproj"
-                )
-                if self._saveProjectTo(Path(target)):
+                suffix = ".beaprojx" if self._saveAsBundle else ".beaproj"
+                self._saveAsBundle = False
+                target = self._projectPathWithSuffix(path, suffix)
+                if self._saveProjectTo(target):
                     self._closeAfterSaveIfNeeded()
             elif action == "loadProject":
                 self._loadProjectFile(path)
@@ -816,9 +855,10 @@ class MainWindow(QMainWindow):
         folder = writableDataDir() / "autosaves"
         folder.mkdir(parents=True, exist_ok=True)
         stamp = datetime.now().strftime("%Y%m%d_%H%M%S")
-        saveProject(
-            self.editing.chart, folder / f"autosave_{stamp}.beaproj", self.bgmPath
-        )
+        # オートセーブは本番形式 (.bea) で保存する。
+        # .bea は音声やエディタ専用情報を含まないため、復元時は
+        # 「インポート > BEATiCA譜面」から開く。
+        saveBinary(self.editing.chart, folder / f"autosave_{stamp}.bea")
 
     def _addToolBar(self, bar):
         """ツールバーを設定位置（上/下）に追加する。
@@ -1447,9 +1487,12 @@ class MainWindow(QMainWindow):
         floating = getattr(self, "floatingActions", None)
         if floating is None or not floating.isVisible():
             return
+        # floatingActions は中央ウィジェットの子なので、メニューバー／ツールバーを
+        # 含むウィンドウ全体ではなく、親ウィジェットの内側に配置する。
+        parent = floating.parentWidget() or self
         hint = floating.sizeHint()
-        x = max(0, (self.width() - hint.width()) // 2)
-        y = max(0, self.height() - hint.height() - 8)
+        x = max(0, (parent.width() - hint.width()) // 2)
+        y = max(0, parent.height() - hint.height() - 8)
         floating.setGeometry(x, y, hint.width(), hint.height())
 
     def resizeEvent(self, event):
