@@ -46,6 +46,7 @@ from PySide6.QtWidgets import (
 
 from etc import constants as Const
 from objects.audio_engine import AudioEngine
+from objects.chart import enforceSkyKnotBeats
 from objects.edit import (
     EditingChart,
     EditMode,
@@ -1890,7 +1891,14 @@ class ChartViewWidget(QWidget):
             self.editing.chart.notes.sort(key=lambda n: n.beat)
 
     def _clampSkyKnotsAfterDrag(self):
-        """アンカーノーツのドラッグでknotが範囲外になったらクランプする。"""
+        """アンカーノーツのドラッグでknotを範囲内かつ拍順に補正する。"""
+        _selectedNote, selectedSky = self.editing.selectedSkyNote()
+        selectedKnot = None
+        if selectedSky is not None:
+            index = self.editing.selectedKnotIndex
+            if index is not None and 0 <= index < len(selectedSky.floatings):
+                selectedKnot = selectedSky.floatings[index]
+
         seen: set[int] = set()
         changed = False
         for note in self.editing.chart.notes:
@@ -1901,15 +1909,21 @@ class ChartViewWidget(QWidget):
                 continue
             seen.add(skyNote.id)
             frontBeat, backBeat = self._skyBodyBeatRange(note)
-            noteChanged = False
-            for floating in skyNote.floatings:
-                clamped = max(frontBeat, min(floating.beat, backBeat))
-                if abs(floating.beat - clamped) > 1e-9:
-                    floating.beat = clamped
-                    noteChanged = True
-            if noteChanged:
-                skyNote.floatings.sort(key=lambda f: f.beat)
+            if enforceSkyKnotBeats(
+                skyNote.floatings, frontBeat, backBeat
+            ):
                 changed = True
+                if selectedKnot is not None:
+                    self.editing.selectedKnotIndex = next(
+                        (
+                            i
+                            for i, floating in enumerate(
+                                skyNote.floatings
+                            )
+                            if floating is selectedKnot
+                        ),
+                        self.editing.selectedKnotIndex,
+                    )
         if changed:
             self.skyKnotsChanged.emit()
 
@@ -2069,13 +2083,14 @@ class ChartViewWidget(QWidget):
         # knot の lane はレーン境界の座標（0..LANE_COUNT）なので、
         # 一番右の境界線（_maxLane()+1）まで置ける。
         lane = max(self._minLane(), min(self._maxLane() + 1, anchorLane))
-        skyNote.floatings.append(SkyNoteFloating(beat=beat, lane=lane, positionY=0.0))
-        skyNote.floatings.sort(key=lambda f: f.beat)
+        floating = SkyNoteFloating(beat=beat, lane=lane, positionY=0.0)
+        skyNote.floatings.append(floating)
+        enforceSkyKnotBeats(skyNote.floatings, frontBeat, backBeat)
         self.editing.selectedKnotIndex = next(
             (
                 i
                 for i, f in enumerate(skyNote.floatings)
-                if abs(f.beat - beat) < 1e-6 and abs(f.lane - lane) < 1e-6
+                if f is floating
             ),
             len(skyNote.floatings) - 1,
         )
@@ -2104,15 +2119,16 @@ class ChartViewWidget(QWidget):
             return False
 
         lane = max(self._minLane(), min(self._maxLane() + 1, lane))
-        skyNote.floatings.append(
-            SkyNoteFloating(beat=beat, lane=lane, positionY=positionY)
+        floating = SkyNoteFloating(
+            beat=beat, lane=lane, positionY=positionY
         )
-        skyNote.floatings.sort(key=lambda f: f.beat)
+        skyNote.floatings.append(floating)
+        enforceSkyKnotBeats(skyNote.floatings, frontBeat, backBeat)
         self.editing.selectedKnotIndex = next(
             (
                 i
                 for i, f in enumerate(skyNote.floatings)
-                if abs(f.beat - beat) < 1e-6 and abs(f.lane - lane) < 1e-6
+                if f is floating
             ),
             len(skyNote.floatings) - 1,
         )
@@ -2197,8 +2213,8 @@ class ChartViewWidget(QWidget):
             min(Const.POSITION_Y_VIEW_MAX, positionY),
         )
 
-        # beat順を保ち、選択indexを同じknotに追従させる
-        skyNote.floatings.sort(key=lambda f: f.beat)
+        # 拍順を保ち、選択indexを同じknotに追従させる
+        enforceSkyKnotBeats(skyNote.floatings, frontBeat, backBeat)
         self.editing.selectedKnotIndex = next(
             (i for i, f in enumerate(skyNote.floatings) if f is floating),
             index,
@@ -2298,7 +2314,8 @@ class ChartViewWidget(QWidget):
         size = 8
         # 当たり判定は見た目より大きくする（タッチではさらに広げる）
         hitSize = 40 if self.touchScrollEnabled else 24
-        # knot同士をbeat順で線で繋ぐ
+
+        # knot同士をbeat順で破線で結ぶ（knotの並びを分かりやすくする）
         ordered = sorted(skyNote.floatings, key=lambda f: f.beat)
         if len(ordered) >= 2:
             painter.setPen(QPen(QColor("#0ff"), 1, Qt.PenStyle.DashLine))
@@ -2434,6 +2451,20 @@ class ChartViewWidget(QWidget):
                 knot.lane = max(
                     self._minLane(), min(self._maxLane() + 1, lane)
                 )
+                # 前後の knot より厳密に大きく/小さくなるよう補正する
+                enforceSkyKnotBeats(
+                    skyNote.floatings, frontBeat, backBeat
+                )
+                newIndex = next(
+                    (
+                        i
+                        for i, f in enumerate(skyNote.floatings)
+                        if f is knot
+                    ),
+                    self.draggingKnotIndex,
+                )
+                self.draggingKnotIndex = newIndex
+                self.editing.selectedKnotIndex = newIndex
                 self.skyKnotsChanged.emit()
                 self.update()
                 return
@@ -2959,8 +2990,9 @@ class ChartViewWidget(QWidget):
     def connectSelectedLongNotes(self):
         """選択中の2つのロングノーツを連結して1つにする（MMW4CCの「連結」相当）。
 
-        前半の終点ノーツと後半の始点ノーツを消費し、同じ位置に2つの中継点
-        ノーツを新設する。後半のステップは前半のロングノーツへ移す。
+        前半の終点ノーツと後半の始点ノーツを消費し、その位置に中継点
+        ノーツを新設する（終点と始点が同位置なら1つ）。後半のステップは
+        前半のロングノーツへ移す。
         """
         if not self._canConnectSelection():
             return
@@ -2969,7 +3001,7 @@ class ChartViewWidget(QWidget):
             newNotes = self.editing.connectLongNotes(note1, note2)
             if not newNotes:
                 return
-            # 選択は新設した2ノーツへ（MMW準拠）
+            # 選択は新設した中継点へ（MMW準拠）
             self.editing.selectedNotes = newNotes
         self.noteSelectionChanged.emit()
         self.onChartChanged()
@@ -3190,6 +3222,7 @@ class ChartViewWidget(QWidget):
         if self.editing.recordStateChange(before):
             self.chartEdited.emit()
             self.noteSelectionChanged.emit()
+            self.skyKnotsChanged.emit()
             self.update()
 
     def undo(self):
@@ -3403,13 +3436,23 @@ class ChartViewWidget(QWidget):
         )
         self.editing.nextNoteId += 1
 
-        self._pushAction(
-            LongNotePlaceAction(
-                type="long_note_place",
-                data=longNote,
-                notes=[startNote, endNote],
+        connected = False
+        # 既存ロングノーツの終点（または始点）と重なったら自動で連結する。
+        # 配置と自動連結は1回のUndo/Redoにまとめる。
+        with self.editing.editGroup():
+            self._pushAction(
+                LongNotePlaceAction(
+                    type="long_note_place",
+                    data=longNote,
+                    notes=[startNote, endNote],
+                )
             )
-        )
+            connected = bool(self.editing.autoConnectLongNotes({startId, endId}))
+        # 履歴確定後にUndo/Redoボタンの状態を更新する
+        self.chartEdited.emit()
+        if connected:
+            self.noteSelectionChanged.emit()
+            self.skyKnotsChanged.emit()
         self.update()
 
     def placeEvent(self, beat: float):

@@ -4,7 +4,12 @@ from dataclasses import dataclass, field
 from enum import Enum
 from typing import Any, Literal
 
-from objects.chart import Chart, ensureLayers, normalizeLongNotes
+from objects.chart import (
+    Chart,
+    enforceSkyKnotBeats,
+    ensureLayers,
+    normalizeLongNotes,
+)
 from objects.note import (
     Change,
     CurveType,
@@ -53,6 +58,16 @@ def _defaultFloating(note: Note) -> SkyNoteFloating:
         beat=note.beat,
         lane=note.lane + note.width / 2,
         positionY=0.0,
+    )
+
+
+def _noteRangesOverlap(first: Note, second: Note, epsilon: float = 1e-6) -> bool:
+    """2ノーツが横方向（lane〜lane+width）で重なっているか。"""
+    firstWidth = max(1.0, first.width)
+    secondWidth = max(1.0, second.width)
+    return (
+        first.lane < second.lane + secondWidth - epsilon
+        and second.lane < first.lane + firstWidth - epsilon
     )
 
 
@@ -134,7 +149,7 @@ class LongNoteConnectAction(Action):
     mergedSteps: 連結後の steps（redo で適用する）
     removedLongNote: 連結で削除される後半のロングノーツ
     removedNotes: 削除されるノーツ（[前半の終点, 後半の始点]）
-    newNotes: 新設する中継点ノーツ（[前半終点位置, 後半始点位置]）
+    newNotes: 新設する中継点ノーツ（終点と始点が同位置なら1つ）
     earlierSkyNote: 前半ロングノーツのスカイノーツ（あれば）
     earlierOriginalFloatings: 連結前の前半スカイの knot 列（undo 用）
     mergedFloatings: 連結後の前半スカイの knot 列（redo 用）
@@ -416,8 +431,8 @@ class EditingChart:
                 firstHalfFloatings = [_defaultFloating(startNote)]
             if not secondHalfFloatings:
                 secondHalfFloatings = [_defaultFloating(newStartNote)]
-            firstHalfFloatings.sort(key=lambda floating: floating.beat)
-            secondHalfFloatings.sort(key=lambda floating: floating.beat)
+            enforceSkyKnotBeats(firstHalfFloatings)
+            enforceSkyKnotBeats(secondHalfFloatings)
             newSkyNote = SkyNote(
                 id=newStartId,
                 floatings=secondHalfFloatings,
@@ -473,9 +488,10 @@ class EditingChart:
     def connectLongNotes(self, note1: Note, note2: Note) -> list[Note] | None:
         """2つのロングノーツを連結して1つにする（MMW4CCの「連結」相当）。
 
-        前半の終点ノーツと後半の始点ノーツを消費し、同じ位置に2つの中継点
-        ノーツを新設する。後半のステップは前半のロングノーツへ移す。
-        成功したら新設2ノーツを返し、連結できなければ None を返す。
+        前半の終点ノーツと後半の始点ノーツを消費し、その位置に中継点
+        ノーツを新設する（終点と始点が同じ位置なら1つにまとめる）。
+        後半のステップは前半のロングノーツへ移す。
+        成功したら新設ノーツを返し、連結できなければ None を返す。
         """
         if not self.canConnectNotes(note1, note2):
             return None
@@ -498,42 +514,64 @@ class EditingChart:
         originalSteps = list(earlierHold.steps)
         laterSteps = list(laterHold.steps)
 
-        # 前半の終点位置に新設する中継点（直線で繋ぐ）
-        newMid1Id = self.nextNoteId
-        self.nextNoteId += 1
-        newMid1 = Note(
-            id=newMid1Id,
-            beat=endNote.beat,
-            lane=endNote.lane,
-            width=endNote.width,
-            curveType=CurveType.linear,
-            flickType=FlickType.none,
-            flag=NoteFlag.longNote,
-            layer=earlierStart.layer,
-        )
+        newNotes: list[Note]
+        if abs(endNote.beat - startNote.beat) <= 1e-6:
+            # 終点と始点が同じ位置: 2つ作ると同じ位置に中継点が重なるため
+            # 1つの中継点にまとめる（後半始点の曲線・種類を踏襲）
+            newMidId = self.nextNoteId
+            self.nextNoteId += 1
+            newMid = Note(
+                id=newMidId,
+                beat=startNote.beat,
+                lane=startNote.lane,
+                width=startNote.width,
+                curveType=startNote.curveType,
+                flickType=FlickType.none,
+                flag=NoteFlag.longNote,
+                layer=earlierStart.layer,
+                longNoteStep=startNote.longNoteStep,
+            )
+            newNotes = [newMid]
+            mergedSteps = originalSteps[:-1] + [newMidId] + laterSteps[1:]
+        else:
+            # 前半の終点位置に新設する中継点（直線で繋ぐ）
+            newMid1Id = self.nextNoteId
+            self.nextNoteId += 1
+            newMid1 = Note(
+                id=newMid1Id,
+                beat=endNote.beat,
+                lane=endNote.lane,
+                width=endNote.width,
+                curveType=CurveType.linear,
+                flickType=FlickType.none,
+                flag=NoteFlag.longNote,
+                layer=earlierStart.layer,
+            )
 
-        # 後半の始点位置に新設する中継点（後半始点の曲線・種類を踏襲）
-        newMid2Id = self.nextNoteId
-        self.nextNoteId += 1
-        newMid2 = Note(
-            id=newMid2Id,
-            beat=startNote.beat,
-            lane=startNote.lane,
-            width=startNote.width,
-            curveType=startNote.curveType,
-            flickType=FlickType.none,
-            flag=NoteFlag.longNote,
-            layer=earlierStart.layer,
-            longNoteStep=startNote.longNoteStep,
-        )
+            # 後半の始点位置に新設する中継点（後半始点の曲線・種類を踏襲）
+            newMid2Id = self.nextNoteId
+            self.nextNoteId += 1
+            newMid2 = Note(
+                id=newMid2Id,
+                beat=startNote.beat,
+                lane=startNote.lane,
+                width=startNote.width,
+                curveType=startNote.curveType,
+                flickType=FlickType.none,
+                flag=NoteFlag.longNote,
+                layer=earlierStart.layer,
+                longNoteStep=startNote.longNoteStep,
+            )
+            newNotes = [newMid1, newMid2]
 
-        # 前半のステップ（終点除く）＋新設2中継点＋後半のステップ（始点除く）
-        mergedSteps = (
-            originalSteps[:-1] + [newMid1Id, newMid2Id] + laterSteps[1:]
-        )
+            # 前半のステップ（終点除く）＋新設2中継点＋後半のステップ（始点除く）
+            mergedSteps = (
+                originalSteps[:-1] + [newMid1Id, newMid2Id] + laterSteps[1:]
+            )
+
         beatById = {n.id: n.beat for n in self.chart.notes}
-        beatById[newMid1Id] = newMid1.beat
-        beatById[newMid2Id] = newMid2.beat
+        for note in newNotes:
+            beatById[note.id] = note.beat
         mergedSteps.sort(key=lambda i: beatById[i])
 
         # スカイノーツの引き継ぎ。
@@ -558,7 +596,7 @@ class EditingChart:
             mergedFloatings = _copyFloatings(
                 [*earlierSkyNote.floatings, *laterSkyNote.floatings]
             )
-            mergedFloatings.sort(key=lambda floating: floating.beat)
+            enforceSkyKnotBeats(mergedFloatings)
             laterSkyOriginalId = laterSkyNote.id
             removeLaterSky = True
         elif earlierSkyNote is None and laterSkyNote is not None:
@@ -572,7 +610,7 @@ class EditingChart:
                 mergedSteps=mergedSteps,
                 removedLongNote=laterHold,
                 removedNotes=[endNote, startNote],
-                newNotes=[newMid1, newMid2],
+                newNotes=newNotes,
                 earlierSkyNote=earlierSkyNote,
                 earlierOriginalFloatings=earlierOriginalFloatings,
                 mergedFloatings=mergedFloatings,
@@ -581,7 +619,121 @@ class EditingChart:
                 removeLaterSky=removeLaterSky,
             )
         )
-        return [newMid1, newMid2]
+        return newNotes
+
+    def _findOverlappingLongNotePair(
+        self,
+        candidateNoteIds: set[int] | None = None,
+        skipPairs: set[frozenset[int]] | None = None,
+    ) -> tuple[Note, Note] | None:
+        """終点と始点が同じ位置で重なっているロングノーツの組を1つ返す。
+
+        始点同士・終点同士の重なりは対象外。candidateNoteIds を指定した
+        場合は、そのidのノーツ（終点または始点）が関与する組だけを対象に
+        する。skipPairs に含まれる組（編集前から重なっていた組）は対象外。
+        """
+        notesById = {note.id: note for note in self.chart.notes}
+        longNotesWithEnds: list[tuple[LongNote, Note, Note]] = []
+        for longNote in self.chart.longNotes:
+            if len(longNote.steps) < 2:
+                continue
+            startNote = notesById.get(longNote.steps[0])
+            endNote = notesById.get(longNote.steps[-1])
+            if startNote is None or endNote is None:
+                continue
+            longNotesWithEnds.append((longNote, startNote, endNote))
+
+        def checkPair(
+            earlierHold: LongNote,
+            endNote: Note,
+            laterHold: LongNote,
+            startNote: Note,
+        ) -> tuple[Note, Note] | None:
+            if earlierHold.id == laterHold.id:
+                return None
+            if skipPairs is not None and (
+                frozenset((endNote.id, startNote.id)) in skipPairs
+            ):
+                return None
+            if abs(endNote.beat - startNote.beat) > 1e-6:
+                return None
+            if not _noteRangesOverlap(endNote, startNote):
+                return None
+            if not self.canConnectNotes(endNote, startNote):
+                return None
+            return endNote, startNote
+
+        candidateStarts = longNotesWithEnds
+        if candidateNoteIds is not None:
+            candidateStarts = [
+                item
+                for item in longNotesWithEnds
+                if item[1].id in candidateNoteIds
+            ]
+        for earlierHold, _earlierStart, endNote in longNotesWithEnds:
+            laterHolds = (
+                longNotesWithEnds
+                if candidateNoteIds is None
+                or endNote.id in candidateNoteIds
+                else candidateStarts
+            )
+            for laterHold, startNote, _laterEnd in laterHolds:
+                found = checkPair(earlierHold, endNote, laterHold, startNote)
+                if found is not None:
+                    return found
+        return None
+
+    def _replaceSelectionNotes(
+        self, removedNotes: list[Note], newNotes: list[Note]
+    ) -> None:
+        """連結で消えたノーツを選択していたら、近い中継点へ選択を移す。"""
+        if not self.selectedNotes or not newNotes:
+            return
+        removedIds = {note.id for note in removedNotes}
+        replaced: list[Note] = []
+        replacedIds: set[int] = set()
+        for note in self.selectedNotes:
+            selectedNote = note
+            if note.id in removedIds:
+                selectedNote = min(
+                    newNotes,
+                    key=lambda candidate: (
+                        abs(candidate.beat - note.beat)
+                        + abs(candidate.lane - note.lane)
+                    ),
+                )
+            if selectedNote.id in replacedIds:
+                continue
+            replacedIds.add(selectedNote.id)
+            replaced.append(selectedNote)
+        self.selectedNotes = replaced
+
+    def autoConnectLongNotes(
+        self,
+        candidateNoteIds: set[int] | None = None,
+        skipPairs: set[frozenset[int]] | None = None,
+    ) -> list[Note]:
+        """終点と始点が重なったロングノーツを自動で連結する。
+
+        始点同士・終点同士が重なっていても連結しない。
+        candidateNoteIds を指定した場合は、そのノーツが関与する重なりだけを
+        対象にする。skipPairs に含まれる組（編集前から重なっていた組）は
+        連結しない。連結で新設した中継点ノーツのリストを返す。
+        """
+        connected: list[Note] = []
+        with self.editGroup():
+            while True:
+                pair = self._findOverlappingLongNotePair(
+                    candidateNoteIds, skipPairs
+                )
+                if pair is None:
+                    break
+                newNotes = self.connectLongNotes(*pair)
+                if not newNotes:
+                    break
+                self._replaceSelectionNotes(list(pair), newNotes)
+                connected.extend(newNotes)
+        return connected
 
     def skyNoteOf(self, note: Note) -> SkyNote | None:
         """ノーツに紐づくSkyNoteを返す（ロングノーツは本体に紐づく）
@@ -700,27 +852,99 @@ class EditingChart:
             ),
         )
 
+    @staticmethod
+    def _overlapPairKeys(
+        state: ChartState, candidateNoteIds: set[int] | None = None
+    ) -> set[frozenset[int]]:
+        """スナップショット内で終点と始点が重なっている組のキーを返す。
+
+        編集前から存在する重なりを自動連結の対象外にするために使う。
+        candidateNoteIds を指定した場合は、そのノーツが関与する組だけを返す。
+        """
+        notes = state.notes
+        ends: list[tuple[int, tuple]] = []
+        starts: list[tuple[int, tuple]] = []
+        for (steps,) in state.longNotes.values():
+            if len(steps) < 2:
+                continue
+            startId, endId = steps[0], steps[-1]
+            if startId not in notes or endId not in notes:
+                continue
+            starts.append((startId, notes[startId]))
+            ends.append((endId, notes[endId]))
+
+        pairs: set[frozenset[int]] = set()
+
+        def addPair(
+            endId: int, endValues: tuple, startId: int, startValues: tuple
+        ) -> None:
+            if endId == startId:
+                return
+            endBeat, endLane, endWidth = endValues[:3]
+            startBeat, startLane, startWidth = startValues[:3]
+            if abs(endBeat - startBeat) > 1e-6:
+                return
+            endWidth = max(1.0, endWidth)
+            startWidth = max(1.0, startWidth)
+            if not (
+                endLane < startLane + startWidth - 1e-6
+                and startLane < endLane + endWidth - 1e-6
+            ):
+                return
+            pairs.add(frozenset((endId, startId)))
+
+        if candidateNoteIds is None:
+            for endId, endValues in ends:
+                for startId, startValues in starts:
+                    addPair(endId, endValues, startId, startValues)
+        else:
+            candidateStarts = [
+                item for item in starts if item[0] in candidateNoteIds
+            ]
+            for endId, endValues in ends:
+                targets = (
+                    starts if endId in candidateNoteIds else candidateStarts
+                )
+                for startId, startValues in targets:
+                    addPair(endId, endValues, startId, startValues)
+        return pairs
+
     def recordStateChange(self, before: ChartState) -> bool:
         """直接編集後の状態を履歴へ記録する（編集自体は適用済み）。"""
         after = self.captureState()
         if before == after:
             return False
+        # 位置が変わった（または新設された）ノーツだけを自動連結の対象にする。
+        # 編集前から重なっていた組は、分割直後など意図的な重なりなので連結しない。
+        changedNoteIds = {
+            noteId
+            for noteId, values in after.notes.items()
+            if noteId not in before.notes
+            or before.notes[noteId][:3] != values[:3]
+        }
+        overlapsBefore = self._overlapPairKeys(before, changedNoteIds)
         action = ChartStateAction(
             type="chart_state",
             data=None,
             before=self._stateDiff(before, after),
             after=self._stateDiff(after, before),
         )
-        if self._editGroupDepth > 0:
+        # 状態変更と自動連結を1回のUndo/Redoにまとめる
+        alreadyGrouped = self._editGroupDepth > 0
+        if not alreadyGrouped:
+            self.beginEdit()
+            # 自動連結前の選択（＝編集前の選択）をUndo時の選択にする
+            self._groupSelectionBefore = list(before.selection)
+        try:
             if self._groupActions is None:
                 self._groupActions = []
             self._groupActions.append(action)
-        else:
-            self._commitHistory(
-                [action],
-                list(before.selection),
-                list(after.selection),
-            )
+            # 終点と始点が重なったロングノーツを自動連結する
+            if changedNoteIds:
+                self.autoConnectLongNotes(changedNoteIds, overlapsBefore)
+        finally:
+            if not alreadyGrouped:
+                self.endEdit()
         return True
 
     def _commitHistory(

@@ -52,7 +52,11 @@ from objects.serialize import (
 )
 from objects.types import FixedInteger
 from widgets.file_dialogs import FileDialogController
-from widgets.settings_view import SettingsDialog, applySavedAudioSettings
+from widgets.settings_view import (
+    DEFAULT_EMBED_PROJECT_IMAGE,
+    SettingsDialog,
+    applySavedAudioSettings,
+)
 from widgets.timeline_tab import TimelineTab
 
 ICON_SIZES = {"small": 20, "medium": 32, "large": 48}
@@ -532,7 +536,12 @@ class MainWindow(QMainWindow):
 
     def _exportBundleTo(self, path: Path) -> bool:
         try:
-            saveProjectBundle(self.editing.chart, path, self.bgmPath)
+            saveProjectBundle(
+                self.editing.chart,
+                path,
+                self.bgmPath,
+                image_png=self._projectImagePng(),
+            )
         except Exception as e:  # noqa: BLE001
             diagnostics.log(
                 f"[saveProjectBundle failed] path={path}\n"
@@ -547,20 +556,65 @@ class MainWindow(QMainWindow):
             return False
         return True
 
+    @staticmethod
+    def _embedProjectImageEnabled() -> bool:
+        """設定「保存時に譜面画像を埋め込む」が有効か。"""
+        raw = QSettings("BEATiCA", "EDiTOR").value(
+            "project/embedImage", DEFAULT_EMBED_PROJECT_IMAGE
+        )
+        if isinstance(raw, str):
+            return raw.lower() in ("1", "true", "yes", "on")
+        return bool(raw)
+
+    def _projectImagePng(self) -> bytes | None:
+        """設定が有効なら、譜面プレビューPNGを生成して返す。"""
+        if not self._embedProjectImageEnabled():
+            return None
+        try:
+            from widgets.chart_image import renderChartImagePng
+
+            return renderChartImagePng(
+                self.editing.chart, self.editing.activeLayerId
+            )
+        except Exception as e:  # noqa: BLE001
+            diagnostics.log(
+                "[project image render failed]\n" + traceback.format_exc()
+            )
+            QMessageBox.warning(
+                self,
+                "譜面画像を作成できませんでした",
+                "画像付き保存のための譜面画像を生成できなかったため、"
+                "画像なしで保存します。\n\n"
+                f"{e}",
+            )
+            return None
+
     def exportBundle(self):
         self._startExportBundle()
 
     def _saveProjectTo(self, path: Path) -> bool:
         """指定パスへ保存し、保存済み状態にする。失敗したら False を返す。
 
-        .beaprojx は音声を同梱する ZIP バンドルとして保存し、.beaproj は
-        音声パスを持つ JSON プロジェクトとして保存する。
+        `.beaprojx` は音声を同梱する ZIP バンドル、`.beaproj` は音声パスを
+        持つ JSON プロジェクトとして保存する。設定で画像付き保存が有効なら、
+        どちらも譜面画像を埋め込んだPNGコンテナとして保存する。
         """
         try:
+            image_png = self._projectImagePng()
             if path.suffix.lower() == ".beaprojx":
-                saveProjectBundle(self.editing.chart, path, self.bgmPath)
+                saveProjectBundle(
+                    self.editing.chart,
+                    path,
+                    self.bgmPath,
+                    image_png=image_png,
+                )
             else:
-                saveProject(self.editing.chart, path, self.bgmPath)
+                saveProject(
+                    self.editing.chart,
+                    path,
+                    self.bgmPath,
+                    image_png=image_png,
+                )
         except Exception as e:  # noqa: BLE001
             diagnostics.log(
                 f"[saveProject failed] path={path}\n" + traceback.format_exc()

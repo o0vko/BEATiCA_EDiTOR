@@ -60,6 +60,9 @@ BEATiCA EDiTOR は、BEATiCA 用の譜面を作成・編集するアプリです
 | `.beaprojx` | 音声付きプロジェクト。直接開いて上書き保存できる | 音声を含む |
 | `.bea` | BEATiCA 本番用のバイナリ譜面 | 含まない |
 
+設定で画像付き保存（既定でオン）を有効にすると、`.beaproj` / `.beaprojx` は譜面画像としても
+開けるPNGコンテナになります。詳しくは [画像付きプロジェクト](../project_image.md) を参照してください。
+
 `.bea` の詳しい仕様は [bea_format.md](../bea_format.md) を参照してください。
 
 ---

@@ -3,6 +3,7 @@ from typing import Any
 from PySide6.QtCore import QSettings, Signal
 from PySide6.QtMultimedia import QAudioDevice, QMediaDevices
 from PySide6.QtWidgets import (
+    QCheckBox,
     QComboBox,
     QDialog,
     QDialogButtonBox,
@@ -21,6 +22,9 @@ SETTINGS_APP = "EDiTOR"
 # バッファサイズのプリセット（ミリ秒）。小さいほど低遅延＝高精度。
 BUFFER_MS_OPTIONS = [10, 20, 30, 50, 80, 120, 200]
 DEFAULT_BUFFER_MS = 50.0
+
+# プロジェクト保存時に譜面画像を埋め込むか（既定でオン）
+DEFAULT_EMBED_PROJECT_IMAGE = True
 
 
 class SettingsDialog(QDialog):
@@ -74,6 +78,22 @@ class SettingsDialog(QDialog):
         )
         self.autosaveSpin.valueChanged.connect(self.onAutosaveIntervalChanged)
         form.addRow(QLabel("オートセーブ間隔 (秒, 0=無効)"), self.autosaveSpin)
+
+        # プロジェクト保存時に譜面画像を埋め込む（Discord等のプレビュー用）
+        self.embedImageCheck = QCheckBox("譜面画像を埋め込む")
+        self.embedImageCheck.setToolTip(
+            "オンにすると .beaproj / .beaprojx が譜面画像付きで保存されます。\n"
+            "ファイルはPNGとしても開け、Discordでは画像としてプレビューされます。"
+        )
+        raw_embed = QSettings(SETTINGS_ORG, SETTINGS_APP).value(
+            "project/embedImage", DEFAULT_EMBED_PROJECT_IMAGE
+        )
+        if isinstance(raw_embed, str):
+            embed_enabled = raw_embed.lower() in ("1", "true", "yes", "on")
+        else:
+            embed_enabled = bool(raw_embed)
+        self.embedImageCheck.setChecked(embed_enabled)
+        form.addRow(QLabel("プロジェクト画像"), self.embedImageCheck)
 
         # アイコンサイズ（小/中/大）
         self.iconSizeCombo = QComboBox()
@@ -195,6 +215,9 @@ class SettingsDialog(QDialog):
         settings.setValue("ui/type", str(self.uiTypeCombo.currentData()))
         settings.setValue(
             "ui/mobileDetails", str(self.mobileDetailsCombo.currentData())
+        )
+        settings.setValue(
+            "project/embedImage", self.embedImageCheck.isChecked()
         )
 
     def accept(self):

@@ -1,5 +1,7 @@
-"""譜面の読み込み・保存を一箇所にまとめたモジュール（JSON形式）。"""
+"""譜面の読み込み・保存を一箇所にまとめたモジュール（JSON/PNG/ZIP）。"""
 
+import binascii
+import io
 import json
 import os
 import shutil
@@ -53,6 +55,65 @@ try:
     BUNDLE_JSON_COMPRESSION = zipfile.ZIP_DEFLATED
 except ImportError:  # pragma: no cover
     BUNDLE_JSON_COMPRESSION = zipfile.ZIP_STORED
+
+
+# --- 画像付きプロジェクト（PNGコンテナ） ---
+# .beaproj / .beaprojx を、譜面画像として有効なPNGに埋め込む。
+# Discord等はこのファイルを画像としてプレビューでき、エディタは
+# 独自チャンクから譜面データを取り出す。
+PNG_SIGNATURE = b"\x89PNG\r\n\x1a\n"
+EMBED_PROJECT_CHUNK = b"beAt"
+EMBED_BUNDLE_CHUNK = b"beZP"
+
+
+def _pngChunk(chunk_type: bytes, payload: bytes) -> bytes:
+    """PNGチャンク（長さ + タイプ + データ + CRC32）を組み立てる。"""
+    body = chunk_type + payload
+    return (
+        len(payload).to_bytes(4, "big")
+        + body
+        + (binascii.crc32(body) & 0xFFFFFFFF).to_bytes(4, "big")
+    )
+
+
+def embedPngChunk(image_png: bytes, chunk_type: bytes, payload: bytes) -> bytes:
+    """有効なPNGのIEND直前に独自チャンクを挿入して返す。"""
+    if not image_png.startswith(PNG_SIGNATURE):
+        raise ValueError("PNG画像ではありません")
+    iend = image_png.rfind(b"IEND")
+    if iend < 4:
+        raise ValueError("PNGのIENDが見つかりません")
+    # IENDチャンクの長さフィールド（IENDの4バイト前）に挿入する
+    insert_at = iend - 4
+    return (
+        image_png[:insert_at]
+        + _pngChunk(chunk_type, payload)
+        + image_png[insert_at:]
+    )
+
+
+def readPngChunk(data: bytes, chunk_type: bytes) -> bytes | None:
+    """PNGコンテナから指定タイプのチャンクを取り出す（無ければNone）。"""
+    if not data.startswith(PNG_SIGNATURE):
+        return None
+    pos = len(PNG_SIGNATURE)
+    while pos + 12 <= len(data):
+        length = int.from_bytes(data[pos : pos + 4], "big")
+        current_type = data[pos + 4 : pos + 8]
+        payload_start = pos + 8
+        payload_end = payload_start + length
+        if payload_end + 4 > len(data):
+            break
+        if current_type == chunk_type:
+            return data[payload_start:payload_end]
+        pos = payload_end + 4
+        if current_type == b"IEND":
+            break
+    return None
+
+
+def isPngProject(data: bytes) -> bool:
+    return data.startswith(PNG_SIGNATURE)
 
 
 class BeaVersionError(ValueError):
@@ -304,17 +365,37 @@ def loadChart(path: Path) -> Chart:
 
 
 # --- プロジェクトファイル（.beaproj: JSON, BGMパス保持） ---
-def saveProject(chart: Chart, path: Path, bgm_path: str | None = None):
+def saveProject(
+    chart: Chart,
+    path: Path,
+    bgm_path: str | None = None,
+    image_png: bytes | None = None,
+):
     _validateChartId(chart.id)
     d = chartToDict(chart)
     d["bgm"] = bgm_path or ""
+    payload = json.dumps(d, ensure_ascii=False, indent=2).encode("utf-8")
+    if image_png is not None:
+        # 画像付き: PNGとして有効なファイルに譜面JSONを埋め込む
+        path.write_bytes(
+            embedPngChunk(image_png, EMBED_PROJECT_CHUNK, payload)
+        )
+        return
     with open(path, "w", encoding="utf-8") as f:
-        json.dump(d, f, ensure_ascii=False, indent=2)
+        f.write(payload.decode("utf-8"))
 
 
 def loadProject(path: Path) -> tuple[Chart, str]:
-    with open(path, "r", encoding="utf-8") as f:
-        d = json.load(f)
+    data = path.read_bytes()
+    if isPngProject(data):
+        project_data = readPngChunk(data, EMBED_PROJECT_CHUNK)
+        if project_data is None:
+            raise ValueError(
+                "画像付きプロジェクトに譜面データが含まれていません"
+            )
+        d = json.loads(project_data.decode("utf-8"))
+    else:
+        d = json.loads(data.decode("utf-8"))
     bgm = d.get("bgm", "") or ""
     return chartFromDict(d), bgm
 
@@ -344,12 +425,17 @@ def _safeBundleBasename(name: str) -> str:
 
 
 def saveProjectBundle(
-    chart: Chart, path: Path, bgm_path: str | None = None
+    chart: Chart,
+    path: Path,
+    bgm_path: str | None = None,
+    image_png: bytes | None = None,
 ) -> None:
     """譜面JSONとBGMをZIPでまとめた .beaprojx を書き出す。
 
     音声は再圧縮せず ZIP_STORED で格納する（mp3/ogg等は既に圧縮済みで、
     モバイルでの保存時間を増やさないため）。
+    image_png を指定すると、PNG画像にZIP全体を埋め込んだ
+    「画像付きバンドル」として保存する。
     """
     _validateChartId(chart.id)
     audio_path: Path | None = None
@@ -366,6 +452,7 @@ def saveProjectBundle(
 
     d = chartToDict(chart)
     d["bgm"] = audio_entry
+    project_payload = json.dumps(d, ensure_ascii=False, indent=2).encode("utf-8")
     manifest = {
         "format": BUNDLE_FORMAT,
         "version": BUNDLE_VERSION,
@@ -373,28 +460,41 @@ def saveProjectBundle(
         "audio": audio_entry,
     }
 
+    def writeEntries(zf: zipfile.ZipFile) -> None:
+        zf.writestr(
+            BUNDLE_MANIFEST_ENTRY,
+            json.dumps(manifest, ensure_ascii=False, indent=2).encode(
+                "utf-8"
+            ),
+            compress_type=BUNDLE_JSON_COMPRESSION,
+        )
+        zf.writestr(
+            BUNDLE_PROJECT_ENTRY,
+            project_payload,
+            compress_type=BUNDLE_JSON_COMPRESSION,
+        )
+        if audio_path is not None and audio_entry:
+            zf.write(
+                audio_path,
+                arcname=audio_entry,
+                compress_type=zipfile.ZIP_STORED,
+            )
+
     path.parent.mkdir(parents=True, exist_ok=True)
     tmp = path.with_name(path.name + ".tmp")
     try:
-        with zipfile.ZipFile(tmp, "w", allowZip64=True) as zf:
-            zf.writestr(
-                BUNDLE_MANIFEST_ENTRY,
-                json.dumps(manifest, ensure_ascii=False, indent=2).encode(
-                    "utf-8"
-                ),
-                compress_type=BUNDLE_JSON_COMPRESSION,
-            )
-            zf.writestr(
-                BUNDLE_PROJECT_ENTRY,
-                json.dumps(d, ensure_ascii=False, indent=2).encode("utf-8"),
-                compress_type=BUNDLE_JSON_COMPRESSION,
-            )
-            if audio_path is not None and audio_entry:
-                zf.write(
-                    audio_path,
-                    arcname=audio_entry,
-                    compress_type=zipfile.ZIP_STORED,
+        if image_png is None:
+            with zipfile.ZipFile(tmp, "w", allowZip64=True) as zf:
+                writeEntries(zf)
+        else:
+            buffer = io.BytesIO()
+            with zipfile.ZipFile(buffer, "w", allowZip64=True) as zf:
+                writeEntries(zf)
+            tmp.write_bytes(
+                embedPngChunk(
+                    image_png, EMBED_BUNDLE_CHUNK, buffer.getvalue()
                 )
+            )
         os.replace(tmp, path)
     finally:
         try:
@@ -406,11 +506,25 @@ def saveProjectBundle(
 def loadProjectBundle(path: Path, extract_dir: Path) -> tuple[Chart, str]:
     """ZIPの .beaprojx を読み込み、(譜面, 展開したBGMパス) を返す。
 
-    BGMは extract_dir に展開する。extract_dir は呼び出し側で一意な
-    ディレクトリを用意すること。
+    画像付きバンドル（PNGコンテナ）の場合は、埋め込まれたZIPを
+    メモリ上で読み込む。BGMは extract_dir に展開する。extract_dir は
+    呼び出し側で一意なディレクトリを用意すること。
     """
+    with open(path, "rb") as f:
+        signature = f.read(len(PNG_SIGNATURE))
+    if signature == PNG_SIGNATURE:
+        raw = path.read_bytes()
+        bundle_data = readPngChunk(raw, EMBED_BUNDLE_CHUNK)
+        if bundle_data is None:
+            raise ValueError(
+                "画像付きバンドルに音声・譜面データが含まれていません"
+            )
+        source: Path | io.BytesIO = io.BytesIO(bundle_data)
+    else:
+        source = path
+
     try:
-        with zipfile.ZipFile(path, "r") as zf:
+        with zipfile.ZipFile(source, "r") as zf:
             try:
                 manifest_data = zf.read(BUNDLE_MANIFEST_ENTRY)
             except KeyError:
