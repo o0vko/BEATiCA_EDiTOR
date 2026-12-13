@@ -250,6 +250,7 @@ def _add_ios_photo_bridge_to_project(project: Path) -> None:
             '\t\t\t\t\t"$(inherited)",\n'
             '\t\t\t\t\t"-framework", "Photos",\n'
             '\t\t\t\t\t"-framework", "UIKit",\n'
+            '\t\t\t\t\t"-Wl,-u,_BEATICASavePNGToAlbum",\n'
             "\t\t\t\t);\n",
         )
 

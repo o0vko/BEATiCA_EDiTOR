@@ -13,19 +13,29 @@ import os
 import sys
 from contextlib import suppress
 
+from etc import diagnostics
+
 IS_ANDROID = "ANDROID_PRIVATE" in os.environ or hasattr(
     sys, "getandroidapkpath"
 )
 IS_IOS = sys.platform == "ios"
 
 
+def _log(text: str) -> None:
+    diagnostics.log(text)
+
+
 def saveImageToGallery(png: bytes, filename: str) -> bool:
     """PNGバイト列を端末の写真アルバムへ保存する。成功したら True。"""
+    _log(f"[gallery] save requested platform={'ios' if IS_IOS else 'android' if IS_ANDROID else 'desktop'}\n")
     if IS_ANDROID:
-        return _saveAndroid(png, filename)
-    if IS_IOS:
-        return _saveIOS(png)
-    return False
+        result = _saveAndroid(png, filename)
+    elif IS_IOS:
+        result = _saveIOS(png)
+    else:
+        result = False
+    _log(f"[gallery] result={result}\n")
+    return result
 
 
 def _saveAndroid(png: bytes, filename: str) -> bool:
@@ -100,19 +110,50 @@ def _saveAndroid(png: bytes, filename: str) -> bool:
         return False
 
 
-def _saveIOS(png: bytes) -> bool:
-    try:
-        import ctypes
+def _loadIOSSaveFunction():
+    """Resolve the injected Objective-C function from the app executable."""
+    import ctypes
 
-        process = ctypes.CDLL(None)
-        save = process.BEATICASavePNGToAlbum
-    except Exception:  # noqa: BLE001
+    errors: list[str] = []
+    candidates: list[str | None] = [None]
+    executable = getattr(sys, "executable", "")
+    if executable:
+        candidates.append(executable)
+
+    for candidate in candidates:
+        label = "main" if candidate is None else candidate
+        try:
+            process = ctypes.CDLL(candidate) if candidate else ctypes.CDLL(None)
+        except Exception as e:  # noqa: BLE001
+            errors.append(f"{label}: CDLL failed: {e}")
+            continue
+        try:
+            save = process.BEATICASavePNGToAlbum
+        except AttributeError as e:
+            errors.append(f"{label}: symbol missing: {e}")
+            continue
+        _log(f"[gallery] iOS bridge found via {label}\n")
+        return save
+
+    for error in errors:
+        _log(f"[gallery] {error}\n")
+    return None
+
+
+def _saveIOS(png: bytes) -> bool:
+    save = _loadIOSSaveFunction()
+    if save is None:
         return False
+
+    import ctypes
 
     save.argtypes = [ctypes.c_void_p, ctypes.c_ulong]
     save.restype = ctypes.c_int
     buffer = ctypes.create_string_buffer(png)
     try:
-        return bool(save(ctypes.cast(buffer, ctypes.c_void_p), len(png)))
-    except Exception:  # noqa: BLE001
+        result = int(save(ctypes.cast(buffer, ctypes.c_void_p), len(png)))
+        _log(f"[gallery] BEATICASavePNGToAlbum returned {result}\n")
+        return bool(result)
+    except Exception as e:  # noqa: BLE001
+        _log(f"[gallery] BEATICASavePNGToAlbum call failed: {e}\n")
         return False
