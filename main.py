@@ -52,11 +52,7 @@ from objects.serialize import (
 )
 from objects.types import FixedInteger
 from widgets.file_dialogs import FileDialogController
-from widgets.settings_view import (
-    DEFAULT_EMBED_PROJECT_IMAGE,
-    SettingsDialog,
-    applySavedAudioSettings,
-)
+from widgets.settings_view import SettingsDialog, applySavedAudioSettings
 from widgets.timeline_tab import TimelineTab
 
 ICON_SIZES = {"small": 20, "medium": 32, "large": 48}
@@ -223,6 +219,9 @@ class MainWindow(QMainWindow):
         exportBundleAction = QAction("BEATiCAバンドル (.beaprojx)", self)
         exportBundleAction.triggered.connect(self.exportBundle)
         exportMenu.addAction(exportBundleAction)
+        exportChartImageAction = QAction("譜面画像 (.png)", self)
+        exportChartImageAction.triggered.connect(self.exportChartImage)
+        exportMenu.addAction(exportChartImageAction)
 
         fileMenu.addSeparator()
 
@@ -536,12 +535,7 @@ class MainWindow(QMainWindow):
 
     def _exportBundleTo(self, path: Path) -> bool:
         try:
-            saveProjectBundle(
-                self.editing.chart,
-                path,
-                self.bgmPath,
-                image_png=self._projectImagePng(),
-            )
+            saveProjectBundle(self.editing.chart, path, self.bgmPath)
         except Exception as e:  # noqa: BLE001
             diagnostics.log(
                 f"[saveProjectBundle failed] path={path}\n"
@@ -556,38 +550,43 @@ class MainWindow(QMainWindow):
             return False
         return True
 
-    @staticmethod
-    def _embedProjectImageEnabled() -> bool:
-        """設定「保存時に譜面画像を埋め込む」が有効か。"""
-        raw = QSettings("BEATiCA", "EDiTOR").value(
-            "project/embedImage", DEFAULT_EMBED_PROJECT_IMAGE
+    def _startExportChartImage(self):
+        self._pendingFileAction = "exportChartImage"
+        base = writableDataDir()
+        chart_id = self.editing.chart.id or "chart"
+        self.fileDialogs.saveFile(
+            self,
+            "譜面画像を保存",
+            "PNG画像 (*.png)",
+            str(base / f"{chart_id}.png"),
+            directory=str(base),
+            defaultSuffix="png",
         )
-        if isinstance(raw, str):
-            return raw.lower() in ("1", "true", "yes", "on")
-        return bool(raw)
 
-    def _projectImagePng(self) -> bytes | None:
-        """設定が有効なら、譜面プレビューPNGを生成して返す。"""
-        if not self._embedProjectImageEnabled():
-            return None
+    def _exportChartImageTo(self, path: Path) -> bool:
         try:
             from widgets.chart_image import renderChartImagePng
 
-            return renderChartImagePng(
+            png = renderChartImagePng(
                 self.editing.chart, self.editing.activeLayerId
             )
+            path.write_bytes(png)
         except Exception as e:  # noqa: BLE001
             diagnostics.log(
-                "[project image render failed]\n" + traceback.format_exc()
+                f"[exportChartImage failed] path={path}\n"
+                + traceback.format_exc()
             )
             QMessageBox.warning(
                 self,
-                "譜面画像を作成できませんでした",
-                "画像付き保存のための譜面画像を生成できなかったため、"
-                "画像なしで保存します。\n\n"
-                f"{e}",
+                "譜面画像を書き出せませんでした",
+                "画像を生成できませんでした。\n\n"
+                f"{path}\n\n{e}",
             )
-            return None
+            return False
+        return True
+
+    def exportChartImage(self):
+        self._startExportChartImage()
 
     def exportBundle(self):
         self._startExportBundle()
@@ -596,25 +595,13 @@ class MainWindow(QMainWindow):
         """指定パスへ保存し、保存済み状態にする。失敗したら False を返す。
 
         `.beaprojx` は音声を同梱する ZIP バンドル、`.beaproj` は音声パスを
-        持つ JSON プロジェクトとして保存する。設定で画像付き保存が有効なら、
-        どちらも譜面画像を埋め込んだPNGコンテナとして保存する。
+        持つ JSON プロジェクトとして保存する。
         """
         try:
-            image_png = self._projectImagePng()
             if path.suffix.lower() == ".beaprojx":
-                saveProjectBundle(
-                    self.editing.chart,
-                    path,
-                    self.bgmPath,
-                    image_png=image_png,
-                )
+                saveProjectBundle(self.editing.chart, path, self.bgmPath)
             else:
-                saveProject(
-                    self.editing.chart,
-                    path,
-                    self.bgmPath,
-                    image_png=image_png,
-                )
+                saveProject(self.editing.chart, path, self.bgmPath)
         except Exception as e:  # noqa: BLE001
             diagnostics.log(
                 f"[saveProject failed] path={path}\n" + traceback.format_exc()
@@ -879,6 +866,11 @@ class MainWindow(QMainWindow):
                     else f"{path}.beaprojx"
                 )
                 self._exportBundleTo(Path(target))
+            elif action == "exportChartImage":
+                target = (
+                    path if path.lower().endswith(".png") else f"{path}.png"
+                )
+                self._exportChartImageTo(Path(target))
         except Exception as e:  # noqa: BLE001
             diagnostics.log(
                 f"[file action failed] action={action} path={path}\n"
