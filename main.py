@@ -585,7 +585,52 @@ class MainWindow(QMainWindow):
             return False
         return True
 
+    def _chartImageFilename(self) -> str:
+        chart_id = self.editing.chart.id or "chart"
+        stamp = datetime.now().strftime("%Y%m%d_%H%M%S")
+        return f"{chart_id}_{stamp}.png"
+
+    def _saveChartImageToGallery(self) -> bool:
+        """スマホの写真アルバムへ直接保存する。失敗したら False。"""
+        try:
+            from objects.mobile_gallery import saveImageToGallery
+            from widgets.chart_image import renderChartImagePng
+
+            png = renderChartImagePng(
+                self.editing.chart, self.editing.activeLayerId
+            )
+            if saveImageToGallery(png, self._chartImageFilename()):
+                QMessageBox.information(
+                    self,
+                    "譜面画像",
+                    "写真アルバムへの保存を開始しました。"
+                    if IS_IOS
+                    else "写真アルバムに保存しました。",
+                )
+                return True
+            QMessageBox.warning(
+                self,
+                "譜面画像",
+                "アルバムに保存できませんでした。\n"
+                "ファイルとして保存します。",
+            )
+        except Exception as e:  # noqa: BLE001
+            diagnostics.log(
+                "[saveChartImageToGallery failed]\n"
+                + traceback.format_exc()
+            )
+            QMessageBox.warning(
+                self,
+                "譜面画像",
+                "アルバムに保存できませんでした。\n"
+                "ファイルとして保存します。\n\n"
+                f"{e}",
+            )
+        return False
+
     def exportChartImage(self):
+        if (IS_ANDROID or IS_IOS) and self._saveChartImageToGallery():
+            return
         self._startExportChartImage()
 
     def exportBundle(self):

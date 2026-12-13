@@ -13,8 +13,12 @@ CONFIG_PATH = ROOT / "pysidedeploy.spec"
 
 # Pure Python packages the app imports at runtime.  pyside6-android-deploy only
 # installs python3/shiboken6/PySide6, so these are appended to app.requirements
-# and installed by python-for-android's pip step.  (現在は追加パッケージなし)
-ANDROID_REQUIREMENTS = ""
+# and installed by python-for-android's pip step.
+ANDROID_REQUIREMENTS = "pyjnius"
+
+# MediaStore でギャラリーへ保存するため、Android 9 以前向けに書き込み権限を
+# 付ける（Android 10 以降は MediaStore の自アプリ作成なら権限不要）。
+ANDROID_PERMISSIONS = "WRITE_EXTERNAL_STORAGE"
 
 # File extensions p4a must copy into the APK.  Its default list
 # (py,png,jpg,kv,atlas) drops the app's sound effects.
@@ -109,6 +113,159 @@ IOS_APPICON_SLOTS = (
 # Fixed 24-digit uppercase hex IDs for the injected Assets.xcassets entries.
 IOS_ASSET_REF_ID = "BEA7C0DE0000000000000001"
 IOS_ASSET_BUILD_ID = "BEA7C0DE0000000000000002"
+# Injected Photos bridge (BEATICAPhotoSave.m).
+IOS_PHOTO_REF_ID = "BEA7C0DE0000000000000003"
+IOS_PHOTO_BUILD_ID = "BEA7C0DE0000000000000004"
+
+IOS_PHOTO_SOURCE = r"""
+#import <UIKit/UIKit.h>
+#import <Photos/Photos.h>
+
+// Python から ctypes.CDLL(None) で呼び出す。
+// 成功/受付なら 1、画像変換失敗や権限拒否なら 0。
+__attribute__((visibility("default")))
+__attribute__((used))
+int BEATICASavePNGToAlbum(const void *bytes, unsigned long length) {
+    @autoreleasepool {
+        if (bytes == NULL || length == 0) {
+            return 0;
+        }
+        NSData *data = [NSData dataWithBytes:bytes length:length];
+        UIImage *image = [UIImage imageWithData:data];
+        if (image == nil) {
+            return 0;
+        }
+
+        void (^saveBlock)(void) = ^{
+            [[PHPhotoLibrary sharedPhotoLibrary] performChanges:^{
+                [PHAssetChangeRequest creationRequestForAssetFromImage:image];
+            } completionHandler:nil];
+        };
+
+        if (@available(iOS 14, *)) {
+            PHAuthorizationStatus status =
+                [PHPhotoLibrary authorizationStatusForAccessLevel:
+                    PHAccessLevelAddOnly];
+            if (status == PHAuthorizationStatusDenied ||
+                status == PHAuthorizationStatusRestricted) {
+                return 0;
+            }
+            [PHPhotoLibrary requestAuthorizationForAccessLevel:
+                PHAccessLevelAddOnly
+                handler:^(PHAuthorizationStatus newStatus) {
+                    if (newStatus == PHAuthorizationStatusAuthorized ||
+                        newStatus == PHAuthorizationStatusLimited) {
+                        saveBlock();
+                    }
+                }];
+        } else {
+            PHAuthorizationStatus status =
+                [PHPhotoLibrary authorizationStatus];
+            if (status == PHAuthorizationStatusDenied ||
+                status == PHAuthorizationStatusRestricted) {
+                return 0;
+            }
+            [PHPhotoLibrary requestAuthorization:
+                ^(PHAuthorizationStatus newStatus) {
+                    if (newStatus == PHAuthorizationStatusAuthorized) {
+                        saveBlock();
+                    }
+                }];
+        }
+        return 1;
+    }
+}
+"""
+
+
+def _add_ios_photo_bridge_to_project(project: Path) -> None:
+    """Add BEATICAPhotoSave.m to the generated Xcode project."""
+    pbxproj = project / "project.pbxproj"
+    text = pbxproj.read_text(encoding="utf-8")
+    if "BEATICAPhotoSave.m" in text:
+        return
+
+    build_section = "/* Begin PBXBuildFile section */\n"
+    ref_section = "/* Begin PBXFileReference section */\n"
+    if build_section not in text or ref_section not in text:
+        raise RuntimeError("[IOS] Xcodeプロジェクトの形式が想定と異なります")
+
+    text = text.replace(
+        build_section,
+        build_section
+        + f"\t\t{IOS_PHOTO_BUILD_ID} /* BEATICAPhotoSave.m in Sources */ = "
+        f"{{isa = PBXBuildFile; fileRef = {IOS_PHOTO_REF_ID} "
+        "/* BEATICAPhotoSave.m */; };\n",
+        1,
+    )
+    text = text.replace(
+        ref_section,
+        ref_section + f"\t\t{IOS_PHOTO_REF_ID} /* BEATICAPhotoSave.m */ = "
+        "{isa = PBXFileReference; lastKnownFileType = sourcecode.c.objc; "
+        'path = BEATICAPhotoSave.m; sourceTree = "<group>"; };\n',
+        1,
+    )
+
+    main_group = re.search(r"mainGroup = ([0-9A-F]{24});", text)
+    if not main_group:
+        raise RuntimeError("[IOS] XcodeプロジェクトのmainGroupが見つかりません")
+    group_id = main_group.group(1)
+    group_re = re.compile(
+        re.escape(f"\t\t{group_id} = {{\n\t\t\tisa = PBXGroup;\n\t\t\tchildren = (\n")
+    )
+    text, count = group_re.subn(
+        lambda match: (
+            match.group(0)
+            + f"\t\t\t\t{IOS_PHOTO_REF_ID} /* BEATICAPhotoSave.m */,\n"
+        ),
+        text,
+        count=1,
+    )
+    if count != 1:
+        raise RuntimeError("[IOS] Xcodeプロジェクトのメイングループが見つかりません")
+
+    sources_re = re.compile(
+        r"(isa = PBXSourcesBuildPhase;\n"
+        r"\t\t\tbuildActionMask = 2147483647;\n"
+        r"\t\t\tfiles = \(\n)"
+        r"(\t\t\t\);)"
+    )
+    text, count = sources_re.subn(
+        rf"\g<1>\t\t\t\t{IOS_PHOTO_BUILD_ID} "
+        "/* BEATICAPhotoSave.m in Sources */,\n\\g<2>",
+        text,
+        count=1,
+    )
+    if count != 1:
+        raise RuntimeError(
+            "[IOS] XcodeプロジェクトのSourcesビルド phase が見つかりません"
+        )
+
+    # Photos/UIKit を明示的にリンクする（モジュール自動リンクに依存しない）
+    if "OTHER_LDFLAGS" not in text:
+        text = text.replace(
+            "buildSettings = {\n",
+            "buildSettings = {\n"
+            "\t\t\t\tOTHER_LDFLAGS = (\n"
+            '\t\t\t\t\t"$(inherited)",\n'
+            '\t\t\t\t\t"-framework", "Photos",\n'
+            '\t\t\t\t\t"-framework", "UIKit",\n'
+            "\t\t\t\t);\n",
+        )
+
+    pbxproj.write_text(text, encoding="utf-8")
+
+
+def _install_ios_photo_bridge(project: Path) -> None:
+    """Install the Photos framework bridge used by the chart image export."""
+    try:
+        source = project.parent / "BEATICAPhotoSave.m"
+        source.write_text(IOS_PHOTO_SOURCE, encoding="utf-8")
+        _add_ios_photo_bridge_to_project(project)
+    except Exception as e:  # noqa: BLE001
+        # ブリッジが無くてもアプリ自体はビルドできるようにする。
+        # その場合、画像保存はファイル書き出しへフォールバックする。
+        print(f"[IOS] photo bridge injection failed: {e}")
 
 
 def _write_ios_icon(source: Path, destination: Path, pixels: int) -> None:
@@ -316,6 +473,8 @@ def build_ios(config) -> None:
     # pyside6-ios-deploy はアイコンを一切生成しないため、アセットカタログ
     # を作って Xcode プロジェクトの Resources に登録する。
     _install_ios_app_icon(project, icon_path)
+    # 譜面画像を写真アルバムへ保存するための ObjC ブリッジ。
+    _install_ios_photo_bridge(project)
 
     # 横向き固定と表示名・Bundle ID を Info.plist に反映
     # （pyside6-ios-deploy は Info.plist を xcodeproj と同じ階層に置く）
@@ -361,6 +520,10 @@ def build_ios(config) -> None:
         info["LSSupportsOpeningDocumentsInPlace"] = True
         # Assets.xcassets/AppIcon.appiconset をホーム画面アイコンとして使う
         info["CFBundleIconName"] = "AppIcon"
+        # 譜面画像を写真アルバムへ保存するときの権限説明
+        info["NSPhotoLibraryAddUsageDescription"] = (
+            "譜面画像を写真アルバムに保存するために使用します。"
+        )
         with plist.open("wb") as f:
             plistlib.dump(info, f)
 
@@ -543,6 +706,7 @@ def main():
         env = os.environ.copy()
         env["BEATiCA_ANDROID_REQUIREMENTS"] = ANDROID_REQUIREMENTS
         env["BEATiCA_ANDROID_INCLUDE_EXTS"] = ANDROID_INCLUDE_EXTS
+        env["BEATiCA_ANDROID_PERMISSIONS"] = ANDROID_PERMISSIONS
         env["BEATiCA_ANDROID_ORIENTATION"] = ANDROID_ORIENTATION
         env["BEATiCA_ANDROID_PACKAGE_ID"] = PACKAGE_ID
         if wheel_pyside:

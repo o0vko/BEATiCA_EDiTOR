@@ -130,6 +130,40 @@ def _install_include_exts_workaround() -> None:
     BuildozerConfig._extra_include_exts_workaround = True
 
 
+def _install_permissions_workaround() -> None:
+    if getattr(BuildozerConfig, "_permissions_workaround", False):
+        return
+
+    original_init = BuildozerConfig.__init__
+
+    def __init__(self, *args, **kwargs):
+        original_init(self, *args, **kwargs)
+        extra = [
+            permission.strip()
+            for permission in os.environ.get(
+                "BEATiCA_ANDROID_PERMISSIONS", ""
+            ).split(",")
+            if permission.strip()
+        ]
+        if not extra:
+            return
+        current = (
+            self.get_value("app", "android.permissions", ignore_fail=True) or ""
+        )
+        merged = list(
+            dict.fromkeys(
+                [item.strip() for item in current.split(",") if item.strip()] + extra
+            )
+        )
+        self.set_value("app", "android.permissions", ",".join(merged))
+        # BuildozerConfig writes the spec file at the end of __init__; rewrite it
+        # so the extra permissions reach buildozer.
+        self.update_config()
+
+    BuildozerConfig.__init__ = __init__
+    BuildozerConfig._permissions_workaround = True
+
+
 def _install_orientation_workaround() -> None:
     if getattr(BuildozerConfig, "_orientation_workaround", False):
         return
@@ -286,6 +320,7 @@ def _install_selective_qtlibs_workaround() -> None:
 _install_workaround()
 _install_requirements_workaround()
 _install_include_exts_workaround()
+_install_permissions_workaround()
 _install_orientation_workaround()
 _install_package_workaround()
 _install_buildtools_rc_workaround()
