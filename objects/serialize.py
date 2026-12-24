@@ -116,13 +116,6 @@ def _requireU16(value: int, name: str) -> None:
         )
 
 
-def _requireI16(value: int, name: str) -> None:
-    if not -0x8000 <= value <= 0x7FFF:
-        raise ValueError(
-            f"{name} は -32768〜32767 の範囲にしてください（値: {value}）"
-        )
-
-
 def _validateBinaryLimits(chart: Chart) -> None:
     """v1 の縮小フィールドに収まるか検証する。"""
     _requireU8(chart.difficulty.major, "難易度 major")
@@ -131,7 +124,7 @@ def _validateBinaryLimits(chart: Chart) -> None:
     _requireU16(len(chart.notes), "ノーツ数")
     for note in chart.notes:
         _requireU16(note.id, "ノーツID")
-        _requireI16(note.layer, "ノーツのレイヤーID")
+        _requireU16(note.layer, "ノーツのレイヤーID")
 
     _requireU16(len(chart.longNotes), "ロングノーツ数")
     for longNote in chart.longNotes:
@@ -618,7 +611,7 @@ def readBinary(path: Path) -> Chart:
         for _ in range(note_count):
             note_id, beat, lane, width = struct.unpack("<Hfff", f.read(14))
             curve_raw, flick_raw, flag_raw, layer = struct.unpack(
-                "<BBBh", f.read(5)
+                "<BBBH", f.read(5)
             )
             (step_raw,) = struct.unpack("<B", f.read(1))
             notes.append(

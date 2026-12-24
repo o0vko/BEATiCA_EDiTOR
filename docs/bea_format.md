@@ -20,7 +20,6 @@ BEATiCA EDiTOR が読み書きする本番用譜面ファイル（`.bea`）の�
 | --- | ---: | --- |
 | `uint8` | 1 | 符号なし 8bit 整数 |
 | `uint16` | 2 | 符号なし 16bit 整数（リトルエンディアン） |
-| `int16` | 2 | 符号付き 16bit 整数（リトルエンディアン） |
 | `float32` | 4 | IEEE 754 単精度浮動小数（リトルエンディアン） |
 | `string` | 可変 | `uint8` のバイト長 + ASCII バイト列（NUL 終端なし） |
 
@@ -72,7 +71,7 @@ BEATiCA EDiTOR が読み書きする本番用譜面ファイル（`.bea`）の�
 | 1 | `uint8` | `curveType` | ロングノーツの曲線タイプ（0〜4） |
 | 1 | `uint8` | `flickType` | フリック方向（0〜4） |
 | 1 | `uint8` | `flag` | ノーツ種別フラグ（0〜4） |
-| 2 | `int16` | `layer` | 所属レイヤー ID |
+| 2 | `uint16` | `layer` | 所属レイヤー ID |
 | 1 | `uint8` | `longNoteStep` | ロング中間点の種類（0〜2） |
 
 ノーツに `skyNote` フィールドはありません。スカイノーツとの紐付けは
@@ -270,7 +269,7 @@ BEATiCA EDiTOR が読み書きする本番用譜面ファイル（`.bea`）の�
 | ロングノーツのステップ数 | 65535 |
 | スカイノーツの knot 数 | 65535 |
 | レイヤーの変化数 | 65535 |
-| ノーツのレイヤー ID | -32768〜32767 |
+| ノーツのレイヤー ID | 65535 |
 | 難易度 major / minor | 255 |
 | 拍子の分子 / 分母 | 255 |
 
@@ -323,7 +322,7 @@ for layer in chart.layers:
 - ID は `ReadBytes(idLength)` + `Encoding.ASCII` で読みます。
   `^[A-Za-z0-9_-]{1,64}$` で検証してください。
 - `difficultyType` と `difficultyMajor` / `difficultyMinor` は `ReadByte()` です。
-- ノーツの `layer` は `ReadInt16()` です。
+- ノーツの `layer` は `ReadUInt16()` です。
 - 列挙値（`curveType` / `flickType` / `flag` / `longNoteStep` / knot 曲線）は
   `ReadByte()` です。
 - knot の曲線値 `5` は `null`（自動）へ変換してください。

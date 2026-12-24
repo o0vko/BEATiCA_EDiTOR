@@ -160,6 +160,6 @@ class Note:
             self.curveType.value.to_bytes(1, "little"),
             self.flickType.value.to_bytes(1, "little"),
             self.flag.value.to_bytes(1, "little"),
-            self.layer.to_bytes(2, "little", signed=True),
+            self.layer.to_bytes(2, "little"),
             self.longNoteStep.value.to_bytes(1, "little"),
         ]
