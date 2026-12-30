@@ -6,6 +6,7 @@ import os
 import shutil
 import struct
 import zipfile
+from dataclasses import replace
 from pathlib import Path, PurePosixPath
 
 from objects.chart import (
@@ -551,36 +552,70 @@ def _readCurve(f) -> CurveType:
         return CurveType.linear
 
 
+def _prepareBinaryExportChart(chart: Chart) -> Chart:
+    """書き出し用の複製を作り、Note ID を拍順の 0 始まり連番へ振り直す。
+
+    編集中の譜面は削除や分割で ID に欠番ができるため、.bea へ書き出す
+    データだけを連番化する（元の chart は変更しない）。ロングノーツの
+    steps とスカイノーツのアンカー ID も新しいノーツ ID へ付け替える。
+    """
+    orderedNotes = sorted(chart.notes, key=lambda note: note.beat)
+    noteIdMap: dict[int, int] = {}
+    notes: list[Note] = []
+    for newId, note in enumerate(orderedNotes):
+        noteIdMap[note.id] = newId
+        notes.append(replace(note, id=newId))
+
+    longNotes = [
+        replace(
+            longNote,
+            steps=[noteIdMap.get(step, step) for step in longNote.steps],
+        )
+        for longNote in chart.longNotes
+    ]
+    skyNotes = [
+        replace(skyNote, id=noteIdMap.get(skyNote.id, skyNote.id))
+        for skyNote in chart.skyNotes
+    ]
+    return replace(
+        chart,
+        notes=notes,
+        longNotes=longNotes,
+        skyNotes=skyNotes,
+    )
+
+
 def writeBinary(chart: Chart, path: Path) -> None:
     """v1 の .bea を書き出す。"""
     _validateChartId(chart.id)
     # エクスポートも正規化された状態で書き出す
     normalizeLongNotes(chart)
-    _validateBinaryLimits(chart)
+    exportChart = _prepareBinaryExportChart(chart)
+    _validateBinaryLimits(exportChart)
     with open(path, "wb") as f:
         f.write(BEA_SIGNATURE)
         f.write(BEA_VERSION.to_bytes(2, "little"))
 
-        _writeStr(f, chart.id)
-        f.write(chart.difficultyType.value.to_bytes(1, "little"))
-        f.write(chart.difficulty.major.to_bytes(1, "little"))
-        f.write(chart.difficulty.minor.to_bytes(1, "little"))
-        f.write(struct.pack("<f", chart.offset))
+        _writeStr(f, exportChart.id)
+        f.write(exportChart.difficultyType.value.to_bytes(1, "little"))
+        f.write(exportChart.difficulty.major.to_bytes(1, "little"))
+        f.write(exportChart.difficulty.minor.to_bytes(1, "little"))
+        f.write(struct.pack("<f", exportChart.offset))
 
-        f.write(len(chart.notes).to_bytes(2, "little"))
-        for note in chart.notes:
+        f.write(len(exportChart.notes).to_bytes(2, "little"))
+        for note in exportChart.notes:
             f.writelines(note.toBytes())
 
-        f.write(len(chart.longNotes).to_bytes(2, "little"))
-        for longNote in chart.longNotes:
+        f.write(len(exportChart.longNotes).to_bytes(2, "little"))
+        for longNote in exportChart.longNotes:
             f.writelines(longNote.toBytes())
 
-        f.write(len(chart.skyNotes).to_bytes(2, "little"))
-        for skyNote in chart.skyNotes:
+        f.write(len(exportChart.skyNotes).to_bytes(2, "little"))
+        for skyNote in exportChart.skyNotes:
             f.writelines(skyNote.toBytes())
 
-        f.write(len(chart.layers).to_bytes(2, "little"))
-        for layer in chart.layers:
+        f.write(len(exportChart.layers).to_bytes(2, "little"))
+        for layer in exportChart.layers:
             f.writelines(layer.toBytes())
 
 
