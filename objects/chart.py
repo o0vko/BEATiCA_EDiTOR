@@ -1,14 +1,20 @@
 import enum
+import math
 import re
 from dataclasses import dataclass, field
 from pathlib import Path
 
 from objects.note import (
     Change,
+    Connection,
+    ConnectorType,
+    EndpointType,
+    FlickType,
     Layer,
     LongNote,
     Note,
     NoteFlag,
+    SkyAnchorKind,
     SkyNote,
     SkyNoteFloating,
 )
@@ -16,13 +22,16 @@ from objects.types import FixedInteger
 
 # エディタのプロジェクト形式バージョン（.beaproj の "version"）。
 # 本番バイナリ（.bea）の形式バージョンとは別。
-PROJECT_VERSION = 2
+PROJECT_VERSION = 3
+BEA_FORMAT_VERSION = 2
 
 # 譜面IDに使える文字。空文字は不可。
 # `.` はファイル名・パスで扱いが面倒なので禁止する。
 CHART_ID_PATTERN = r"[A-Za-z0-9_-]+"
 CHART_ID_MAX_LENGTH = 64
 _CHART_ID_RE = re.compile(CHART_ID_PATTERN)
+
+_BEAT_ORDER_EPSILON = 1e-9
 
 
 def isValidChartId(value: str) -> bool:
@@ -46,11 +55,12 @@ class Chart:
     # プロジェクト形式（.beaproj）のバージョン。
     version: int = PROJECT_VERSION
     # 本番バイナリ（.bea）の形式バージョン。プロジェクト内に保存する。
-    formatVersion: int = 1
+    formatVersion: int = BEA_FORMAT_VERSION
     id: str
     difficultyType: Difficulty
     difficulty: FixedInteger
     offset: float
+    # 通常ノーツのみ（ロングノーツの接続点は LongNote が所有する）
     notes: list[Note] = field(default_factory=list)
     longNotes: list[LongNote] = field(default_factory=list)
     skyNotes: list[SkyNote] = field(default_factory=list)
@@ -178,80 +188,261 @@ def normalizeSkyNotes(chart: Chart) -> None:
         enforceSkyKnotBeats(skyNote.floatings)
 
 
-def normalizeLongNotes(chart: Chart) -> None:
-    """ロングノーツの steps を beat 昇順に直し、スカイノーツの紐付けを正規化する。
-
-    スカイノーツは「アンカーノーツのid」だけで識別する。ロングノーツの
-    アンカーは始点(steps[0])。終点や中継点に付いているスカイノーツ
-    （旧データや編集操作の名残）は始点へ統合し、余分な SkyNote は取り除く。
-    これにより、「終点ノーツが通常ノーツとして描画される」「始点〜終点まで
-    スカイが出ない」といった不整合をデータ側で防ぐ。
-
-    本バージョンでは Note.skyNote / LongNote.skyNote を持たないため、
-    紐付けは SkyNote.id とノーツIDの一致だけで表現する。
-    """
-    notesById = {note.id: note for note in chart.notes}
-    # 他のロングノーツのアンカーが使っているスカイノーツid（横取り防止）
-    anchors = {
-        ln.steps[0]
-        for ln in chart.longNotes
-        if ln.steps and ln.steps[0] in notesById
-    }
-
+def ensureConnectionIds(chart: Chart) -> None:
+    """接続点に一意な実行時ID（負数）を割り当てる。既存の有効IDは維持する。"""
+    used: set[int] = set()
+    nextId = -1
     for longNote in chart.longNotes:
-        # 重複を除き、beat 昇順に並べ直す（同時刻は元の順序を維持）
-        steps = list(dict.fromkeys(step for step in longNote.steps if step in notesById))
-        steps.sort(key=lambda stepId: notesById[stepId].beat)
-        longNote.steps[:] = steps
-        if not steps:
-            continue
+        for connection in longNote.connections:
+            if connection.id < 0 and connection.id not in used:
+                used.add(connection.id)
+                nextId = min(nextId, connection.id - 1)
 
-        # 始点/終点は normal/trace/hidden の3種類。
-        # 中間点はコネクターなので longNote に統一する。
-        lastIndex = len(steps) - 1
-        for index, stepId in enumerate(steps):
-            note = notesById[stepId]
-            if index == 0 or index == lastIndex:
-                if note.flag not in (
-                    NoteFlag.longNote,
-                    NoteFlag.trace,
-                    NoteFlag.hidden,
-                ):
-                    note.flag = NoteFlag.longNote
+    # 0 や重複・正数IDは割り当て直す
+    seen: set[int] = set()
+    for longNote in chart.longNotes:
+        for connection in longNote.connections:
+            if connection.id < 0 and connection.id not in seen:
+                seen.add(connection.id)
+                continue
+            connection.id = nextId
+            nextId -= 1
+
+
+def _swapConnectionGeometry(first: Connection, second: Connection) -> None:
+    first.beat, second.beat = second.beat, first.beat
+    first.lane, second.lane = second.lane, first.lane
+    first.width, second.width = second.width, first.width
+
+
+def enforceLongNoteConnectionOrder(longNote: LongNote) -> bool:
+    """接続点の拍順・0長制約を満たすよう、接続点の役割を保ったまま補正する。
+
+    編集操作後に呼ばれる。変更があれば True。
+    """
+    connections = longNote.connections
+    if len(connections) < 2:
+        return False
+
+    changed = False
+    start = connections[0]
+    end = connections[-1]
+    if start.beat > end.beat:
+        _swapConnectionGeometry(start, end)
+        changed = True
+
+    if len(connections) == 2:
+        if (
+            abs(start.beat - end.beat) <= _BEAT_ORDER_EPSILON
+            and (
+                abs(start.lane - end.lane) > _BEAT_ORDER_EPSILON
+                or abs(start.width - end.width) > _BEAT_ORDER_EPSILON
+            )
+        ):
+            end.lane = start.lane
+            end.width = start.width
+            changed = True
+        return changed
+
+    connectors = list(connections[1:-1])
+    connectors.sort(key=lambda connection: connection.beat)
+    ordered = [start, *connectors, end]
+    for index in range(1, len(ordered)):
+        previous = ordered[index - 1]
+        current = ordered[index]
+        if current.beat <= previous.beat + _BEAT_ORDER_EPSILON:
+            current.beat = previous.beat + SKY_KNOT_BEAT_EPSILON
+            changed = True
+    connections[:] = ordered
+    return changed
+
+
+def findItemById(chart: Chart, itemId: int):
+    """通常ノーツまたはロング接続点を実行時IDで検索する。"""
+    if itemId >= 0:
+        return next((note for note in chart.notes if note.id == itemId), None)
+    for longNote in chart.longNotes:
+        for connection in longNote.connections:
+            if connection.id == itemId:
+                return connection
+    return None
+
+
+def longNoteOfConnection(chart: Chart, connection: Connection) -> LongNote | None:
+    """接続点が属するロングノーツを返す。"""
+    for longNote in chart.longNotes:
+        if any(item is connection for item in longNote.connections):
+            return longNote
+    return None
+
+
+def findSkyNote(
+    chart: Chart, anchorKind: SkyAnchorKind, anchorId: int
+) -> SkyNote | None:
+    return next(
+        (
+            skyNote
+            for skyNote in chart.skyNotes
+            if skyNote.anchorKind == anchorKind
+            and skyNote.anchorId == anchorId
+        ),
+        None,
+    )
+
+
+def chartErrors(chart: Chart) -> list[str]:
+    """譜面データの構造的な矛盾を列挙する。"""
+    errors: list[str] = []
+
+    noteIds: set[int] = set()
+    for note in chart.notes:
+        if note.id in noteIds:
+            errors.append(f"通常ノーツIDが重複しています: {note.id}")
+        noteIds.add(note.id)
+        if note.id < 0:
+            errors.append(f"通常ノーツIDが負数です: {note.id}")
+        for value, name in (
+            (note.beat, f"ノーツ{note.id}.beat"),
+            (note.lane, f"ノーツ{note.id}.lane"),
+            (note.width, f"ノーツ{note.id}.width"),
+        ):
+            if not math.isfinite(value):
+                errors.append(f"{name} が有限値ではありません")
+        if not isinstance(note.flag, NoteFlag):
+            errors.append(f"ノーツ{note.id} の flag が不正です")
+
+    longNoteIds: set[int] = set()
+    for longNote in chart.longNotes:
+        if longNote.id in longNoteIds:
+            errors.append(f"ロングノーツIDが重複しています: {longNote.id}")
+        longNoteIds.add(longNote.id)
+        if longNote.id < 0:
+            errors.append(f"ロングノーツIDが負数です: {longNote.id}")
+        connections = longNote.connections
+        if len(connections) < 2:
+            errors.append(
+                f"ロングノーツ{longNote.id} は2接点以上必要です"
+            )
+            continue
+        if not connections[0].isStart:
+            errors.append(
+                f"ロングノーツ{longNote.id} の先頭が始点ではありません"
+            )
+        if not connections[-1].isEnd:
+            errors.append(
+                f"ロングノーツ{longNote.id} の末尾が終点ではありません"
+            )
+        for index, connection in enumerate(connections):
+            if 0 < index < len(connections) - 1:
+                if not connection.isConnector:
+                    errors.append(
+                        f"ロングノーツ{longNote.id} の途中に端点があります"
+                    )
             else:
-                note.flag = NoteFlag.longNote
+                if not connection.isEndpoint:
+                    errors.append(
+                        f"ロングノーツ{longNote.id} の端点位置がコネクターです"
+                    )
+            for value, name in (
+                (connection.beat, "beat"),
+                (connection.lane, "lane"),
+                (connection.width, "width"),
+            ):
+                if not math.isfinite(value):
+                    errors.append(
+                        f"ロングノーツ{longNote.id} の接続点 {name} が有限値ではありません"
+                    )
+            if connection.isConnector:
+                if connection.flickType != FlickType.none:
+                    errors.append(
+                        f"ロングノーツ{longNote.id} のコネクターにフリックがあります"
+                    )
+                if connection.endpointType != EndpointType.normal:
+                    errors.append(
+                        f"ロングノーツ{longNote.id} のコネクターに端点タイプがあります"
+                    )
+            else:
+                if connection.connectorType != ConnectorType.normal:
+                    errors.append(
+                        f"ロングノーツ{longNote.id} の端点にコネクター種別があります"
+                    )
 
-        anchorId = steps[0]
-        skyById = {sky.id: sky for sky in chart.skyNotes}
+        start = connections[0]
+        end = connections[-1]
+        if len(connections) == 2:
+            if start.beat > end.beat + _BEAT_ORDER_EPSILON:
+                errors.append(
+                    f"ロングノーツ{longNote.id} の始点が終点より後ろです"
+                )
+            elif abs(start.beat - end.beat) <= _BEAT_ORDER_EPSILON:
+                if (
+                    abs(start.lane - end.lane) > _BEAT_ORDER_EPSILON
+                    or abs(start.width - end.width) > _BEAT_ORDER_EPSILON
+                ):
+                    errors.append(
+                        f"0長ロングノーツ{longNote.id} の始点と終点の位置が一致しません"
+                    )
+            else:
+                if end.beat - start.beat <= _BEAT_ORDER_EPSILON:
+                    errors.append(
+                        f"ロングノーツ{longNote.id} の拍順が不正です"
+                    )
+        else:
+            previousBeat = start.beat
+            for index, connection in enumerate(connections[1:], start=1):
+                if connection.beat <= previousBeat + _BEAT_ORDER_EPSILON:
+                    errors.append(
+                        f"ロングノーツ{longNote.id} の接続点{index}の拍が"
+                        "前の接続点より後ろになっていません"
+                    )
+                    break
+                previousBeat = connection.beat
+            if start.beat > end.beat + _BEAT_ORDER_EPSILON:
+                errors.append(
+                    f"ロングノーツ{longNote.id} の始点が終点より後ろです"
+                )
+            if len(connections) > 2 and (
+                abs(start.beat - end.beat) <= _BEAT_ORDER_EPSILON
+            ):
+                errors.append(
+                    f"0長ロングノーツ{longNote.id} にコネクターがあります"
+                )
 
-        # このロングノーツに紐づくスカイノーツを集める
-        # （始点/終点/中継点のidと一致するもの）。
-        # 他ロングノーツのアンカーidのスカイノーツは横取りしない。
-        candidates: list[SkyNote] = []
-        seen: set[int] = set()
-        for stepId in steps:
-            skyNote = skyById.get(stepId)
-            if skyNote is None or skyNote.id in seen:
-                continue
-            if skyNote.id != anchorId and skyNote.id in anchors:
-                continue
-            candidates.append(skyNote)
-            seen.add(skyNote.id)
+    seenSkyAnchors: set[tuple[SkyAnchorKind, int]] = set()
+    for skyNote in chart.skyNotes:
+        key = skyNote.anchorKey
+        if key in seenSkyAnchors:
+            errors.append(
+                f"スカイノーツのアンカーが重複しています: "
+                f"{skyNote.anchorKind.name}({skyNote.anchorId})"
+            )
+        seenSkyAnchors.add(key)
+        if skyNote.anchorKind == SkyAnchorKind.note:
+            if skyNote.anchorId not in noteIds:
+                errors.append(
+                    f"スカイノーツのアンカーノーツが見つかりません: id={skyNote.anchorId}"
+                )
+        elif skyNote.anchorKind == SkyAnchorKind.long:
+            if skyNote.anchorId not in longNoteIds:
+                errors.append(
+                    f"スカイノーツのアンカーロングノーツが見つかりません: id={skyNote.anchorId}"
+                )
+        else:
+            errors.append("スカイノーツのアンカー種別が不正です")
+        for floating in skyNote.floatings:
+            for value, name in (
+                (floating.beat, "beat"),
+                (floating.lane, "lane"),
+                (floating.positionY, "positionY"),
+            ):
+                if not math.isfinite(value):
+                    errors.append(f"スカイノーツのknot {name} が有限値ではありません")
 
-        if not candidates:
-            continue
+    return errors
 
-        # アンカーのスカイノーツを優先し、始点以外に付いていたスカイノーツは
-        # 取り除く（終点・中継点に別のスカイノーツが残っていると、通常
-        # ノーツとして描画されたり、knotが二重に見えたりするため）。
-        keep = next(
-            (skyNote for skyNote in candidates if skyNote.id == anchorId),
-            candidates[0],
-        )
-        dropIds = {skyNote.id for skyNote in candidates if skyNote is not keep}
-        keep.id = anchorId
-        chart.skyNotes[:] = [
-            skyNote for skyNote in chart.skyNotes if skyNote.id not in dropIds
-        ]
 
-    normalizeSkyNotes(chart)
+def validateChart(chart: Chart) -> None:
+    """構造的な矛盾があれば ValueError を投げる。"""
+    errors = chartErrors(chart)
+    if errors:
+        raise ValueError("譜面データに矛盾があります:\n" + "\n".join(errors))

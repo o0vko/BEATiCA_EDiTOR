@@ -36,7 +36,14 @@ from objects.chart import (
     isValidChartId,
 )
 from objects.edit import EditingChart
-from objects.note import CurveType, FlickType, LongNoteStepType, NoteFlag
+from objects.note import (
+    Connection,
+    ConnectorType,
+    CurveType,
+    EndpointType,
+    FlickType,
+    NoteFlag,
+)
 from objects.stats import calculateStatistics
 
 
@@ -793,7 +800,7 @@ class DetailsViewWidget(QWidget):
 
         self.statsComboNote = QLabel(
             "コンボ: 通常ノーツ・ダメージ +1\n"
-            "ロング: 始点/終点が「なし」以外 +1、中間点が「不可視」以外 +1、\n"
+            "ロング: 始点/終点が「なし」以外 +1、通常の中間点 +1、\n"
             "長さ8分音符ごとに+1（BPMが240以上の場合は4分音符単位）"
         )
         self.statsComboNote.setWordWrap(True)
@@ -863,11 +870,10 @@ class DetailsViewWidget(QWidget):
             + 2 * self.statsTable.frameWidth()
         )
 
-        notesById = {note.id: note for note in self.editing.chart.notes}
         overlapItems = []
         for issue in stats.overlaps:
-            labelA = self._overlapNoteLabel(notesById.get(issue.noteA))
-            labelB = self._overlapNoteLabel(notesById.get(issue.noteB))
+            labelA = issue.labelA
+            labelB = issue.labelB
             text = (
                 f"拍 {issue.beat:.3f}: {labelA}と{labelB}が"
                 "重なっています"
@@ -962,23 +968,6 @@ class DetailsViewWidget(QWidget):
             return
         self.goToBeatRequested.emit(beatValue)
 
-    @staticmethod
-    def _overlapNoteLabel(note) -> str:
-        """重なり警告に表示するノーツ名を返す。"""
-        if note is None:
-            return "不明なノーツ"
-        if note.flag == NoteFlag.hidden:
-            return "ロング端点（判定なし）"
-        if note.flag == NoteFlag.damage:
-            return "ダメージノーツ"
-        if note.flickType != FlickType.none:
-            return "フリック"
-        if note.flag == NoteFlag.longNote:
-            return "ロング端点"
-        if note.flag == NoteFlag.trace:
-            return "トレース"
-        return "タップ"
-
     def setupNoteTab(self):
         layout = QVBoxLayout()
         layout.setAlignment(Qt.AlignmentFlag.AlignTop)
@@ -1030,15 +1019,15 @@ class DetailsViewWidget(QWidget):
         layout.addWidget(self.noteLayerLabel)
         layout.addWidget(self.noteLayerCombo)
 
-        # ロングノーツ始点/終点タイプ（normal/trace/hidden）
+        # ロングノーツ始点/終点タイプ（normal/trace/none）
         self.holdStartTypeLabel = QLabel("ロング始点タイプ")
         self.holdStartTypeCombo = QComboBox()
         self.holdEndTypeLabel = QLabel("ロング終点タイプ")
         self.holdEndTypeCombo = QComboBox()
         for combo in (self.holdStartTypeCombo, self.holdEndTypeCombo):
-            combo.addItem("通常", NoteFlag.longNote)
-            combo.addItem("トレース", NoteFlag.trace)
-            combo.addItem("なし", NoteFlag.hidden)
+            combo.addItem("通常", EndpointType.normal)
+            combo.addItem("トレース", EndpointType.trace)
+            combo.addItem("なし", EndpointType.none)
         self.holdStartTypeCombo.activated.connect(self.onHoldStartTypeChanged)
         self.holdEndTypeCombo.activated.connect(self.onHoldEndTypeChanged)
         layout.addWidget(self.holdStartTypeLabel)
@@ -1079,9 +1068,9 @@ class DetailsViewWidget(QWidget):
         # 中間点の種類（通常/不可視/無視）
         self.stepTypeLabel = QLabel("中間点の種類")
         self.stepTypeCombo = QComboBox()
-        self.stepTypeCombo.addItem("通常", LongNoteStepType.normal)
-        self.stepTypeCombo.addItem("不可視", LongNoteStepType.hidden)
-        self.stepTypeCombo.addItem("無視", LongNoteStepType.skip)
+        self.stepTypeCombo.addItem("通常", ConnectorType.normal)
+        self.stepTypeCombo.addItem("不可視", ConnectorType.invisible)
+        self.stepTypeCombo.addItem("無視", ConnectorType.ignored)
         self.stepTypeCombo.activated.connect(self.onStepTypeChanged)
         layout.addWidget(self.stepTypeLabel)
         layout.addWidget(self.stepTypeCombo)
@@ -1306,6 +1295,12 @@ class DetailsViewWidget(QWidget):
         self.editing.recordStateChange(before)
         self.chartChanged.emit()
 
+    def _itemLayerId(self, item) -> int:
+        if isinstance(item, Connection):
+            longNote = self.editing.longNoteOf(item)
+            return longNote.layer if longNote is not None else 0
+        return item.layer
+
     def _refreshNoteLayerCombo(self, first=None):
         """所属レイヤーコンボを現在のレイヤー一覧で更新し、first のレイヤーを選択"""
         self.noteLayerCombo.blockSignals(True)
@@ -1316,7 +1311,8 @@ class DetailsViewWidget(QWidget):
             )
             self.noteLayerCombo.addItem(label, layer.id)
         if first is not None:
-            index = self.noteLayerCombo.findData(first.layer)
+            layer_id = self._itemLayerId(first)
+            index = self.noteLayerCombo.findData(layer_id)
             if index >= 0:
                 self.noteLayerCombo.setCurrentIndex(index)
         self.noteLayerCombo.blockSignals(False)
@@ -1326,48 +1322,46 @@ class DetailsViewWidget(QWidget):
         if layer_id is None:
             return
         before = self.editing.captureState()
-        for note in self.editing.selectedNotes:
-            note.layer = layer_id
+        for item in self.editing.selectedNotes:
+            if isinstance(item, Connection):
+                longNote = self.editing.longNoteOf(item)
+                if longNote is not None:
+                    longNote.layer = layer_id
+            else:
+                item.layer = layer_id
         self.editing.recordStateChange(before)
         self.chartChanged.emit()
 
-    def _containingLongNote(self, note):
-        return next(
-            (ln for ln in self.editing.chart.longNotes if note.id in ln.steps),
-            None,
-        )
+    def _containingLongNote(self, item):
+        if isinstance(item, Connection):
+            return self.editing.longNoteOf(item)
+        return None
 
-    def _noteHasSky(self, note) -> bool:
-        """通常/ロングノーツ alike で「アンカーノーツのid」により判定"""
-        return self.editing.skyNoteOf(note) is not None
+    def _noteHasSky(self, item) -> bool:
+        """通常ノーツ/ロング接続点に紐づくスカイノーツの有無"""
+        return self.editing.skyNoteOf(item) is not None
 
-    def _canOwnSkyNote(self, note) -> bool:
-        """そのノーツ自身がスカイノーツを持てるか。
+    def _canOwnSkyNote(self, item) -> bool:
+        """その項目がスカイノーツを持てるか。ロングは始点接続点のみ。"""
+        if isinstance(item, Connection):
+            longNote = self._containingLongNote(item)
+            if longNote is None or not longNote.connections:
+                return False
+            return item is longNote.start
+        return True
 
-        ロングノーツは始点だけがスカイノーツを持てる（終点・中継点に
-        別途スカイノーツを付けることはできない）。通常ノーツは常に可。
-        """
-        ln = self._containingLongNote(note)
-        if ln is None or not ln.steps:
-            return True
-        return note.id == ln.steps[0]
-
-    def _isConnector(self, note) -> bool:
-        ln = self._containingLongNote(note)
-        if ln is None or len(ln.steps) < 2:
-            return False
-        return note.id != ln.steps[0] and note.id != ln.steps[-1]
+    def _isConnector(self, item) -> bool:
+        return isinstance(item, Connection) and item.isConnector
 
     def onTraceChanged(self, checked: bool):
         before = self.editing.captureState()
-        for note in self.editing.selectedNotes:
-            # ロングノーツの始点/終点は専用のタイプコンボで設定する
-            if self._containingLongNote(note) is not None:
+        for item in self.editing.selectedNotes:
+            if isinstance(item, Connection):
                 continue
             if checked:
-                note.flag = NoteFlag.trace
-            elif note.flag == NoteFlag.trace:
-                note.flag = NoteFlag.none
+                item.flag = NoteFlag.trace
+            elif item.flag == NoteFlag.trace:
+                item.flag = NoteFlag.none
         if checked:
             self.damageCheck.blockSignals(True)
             self.damageCheck.setChecked(False)
@@ -1379,17 +1373,16 @@ class DetailsViewWidget(QWidget):
         with self.editing.editGroup():
             before = self.editing.captureState()
             changed = False
-            for note in self.editing.selectedNotes:
-                # ロングノーツの始点/終点は専用のタイプコンボで設定する
-                if self._containingLongNote(note) is not None:
+            for item in self.editing.selectedNotes:
+                if isinstance(item, Connection):
                     continue
                 if checked:
-                    if note.flag != NoteFlag.damage:
-                        note.flag = NoteFlag.damage
+                    if item.flag != NoteFlag.damage:
+                        item.flag = NoteFlag.damage
                         changed = True
-                    note.flickType = FlickType.none
-                elif note.flag == NoteFlag.damage:
-                    note.flag = NoteFlag.none
+                    item.flickType = FlickType.none
+                elif item.flag == NoteFlag.damage:
+                    item.flag = NoteFlag.none
                     changed = True
             if checked:
                 self.traceCheck.blockSignals(True)
@@ -1407,21 +1400,21 @@ class DetailsViewWidget(QWidget):
             self.editing.recordStateChange(before)
         self.chartChanged.emit()
 
-    def _setHoldEndpointFlag(self, target: NoteFlag, isStart: bool):
+    def _setHoldEndpointFlag(self, target: EndpointType, isStart: bool):
         """選択中のロングノーツ始点/終点のタイプを変更する。"""
         before = self.editing.captureState()
         changed = False
-        for note in self.editing.selectedNotes:
-            longNote = self._containingLongNote(note)
-            if longNote is None or not longNote.steps:
+        for item in self.editing.selectedNotes:
+            if not isinstance(item, Connection):
                 continue
-            targetId = (
-                longNote.steps[0] if isStart else longNote.steps[-1]
-            )
-            if note.id != targetId:
+            longNote = self.editing.longNoteOf(item)
+            if longNote is None or not longNote.connections:
                 continue
-            if note.flag != target:
-                note.flag = target
+            targetConnection = longNote.start if isStart else longNote.end
+            if item is not targetConnection:
+                continue
+            if item.endpointType != target:
+                item.endpointType = target
                 changed = True
         if changed:
             self.editing.recordStateChange(before)
@@ -1440,17 +1433,19 @@ class DetailsViewWidget(QWidget):
     def onFlickTypeChanged(self, index: int):
         flick = self.flickTypeCombo.itemData(index)
         before = self.editing.captureState()
-        for note in self.editing.selectedNotes:
-            # 中間点（コネクター）はフリック非対応
-            if self._isConnector(note):
+        for item in self.editing.selectedNotes:
+            if isinstance(item, Connection):
+                if item.isConnector:
+                    continue
+                item.flickType = flick
                 continue
             # ダメージノーツにフリック方向を付けた場合は通常フリックへ
-            if flick != FlickType.none and note.flag == NoteFlag.damage:
-                note.flag = NoteFlag.none
+            if flick != FlickType.none and item.flag == NoteFlag.damage:
+                item.flag = NoteFlag.none
                 self.damageCheck.blockSignals(True)
                 self.damageCheck.setChecked(False)
                 self.damageCheck.blockSignals(False)
-            note.flickType = flick
+            item.flickType = flick
         self.editing.recordStateChange(before)
         self.chartChanged.emit()
 
@@ -1500,28 +1495,27 @@ class DetailsViewWidget(QWidget):
 
     def onCurveTypeChanged(self, index: int):
         curve = self.curveTypeCombo.itemData(index)
-        # 選択中のロングノーツのステップ（始点・中間点）のcurveTypeを変更。
-        # 各ステップのcurveTypeは「そのステップから次ステップへの区間」に適用される
-        # （MMWのdrawHoldCurveがstart.easeを使うのと同じ）。
         before = self.editing.captureState()
-        for note in self.editing.selectedNotes:
-            if self._containingLongNote(note) is not None:
-                note.curveType = curve
+        for item in self.editing.selectedNotes:
+            item.curveType = curve
         self.editing.recordStateChange(before)
         self.chartChanged.emit()
 
     def onStepTypeChanged(self, index: int):
         step_type = self.stepTypeCombo.itemData(index)
-        # 選択中のロングノーツ中間点（コネクター）の種類を変更
         before = self.editing.captureState()
-        for note in self.editing.selectedNotes:
-            if self._isConnector(note):
-                note.longNoteStep = step_type
+        for item in self.editing.selectedNotes:
+            if (
+                isinstance(item, Connection)
+                and item.isConnector
+                and step_type is not None
+            ):
+                item.connectorType = step_type
         self.editing.recordStateChange(before)
         self.chartChanged.emit()
 
     def updateNoteInfo(self):
-        """選択ノーツの情報を更新"""
+        """選択項目の情報を更新"""
         selected = self.editing.selectedNotes
         if not selected:
             self.noteInfoLabel.setText("ノーツを選択してください")
@@ -1533,7 +1527,6 @@ class DetailsViewWidget(QWidget):
         self.setEnabledNoteControls(True)
         self.setNoteControlsVisible(True)
 
-        # 先頭ノーツの値を表示（シグナルを止めて再帰を防ぐ）
         first = selected[0]
         self._refreshNoteLayerCombo(first)
         for widget, value in (
@@ -1545,59 +1538,59 @@ class DetailsViewWidget(QWidget):
             widget.setValue(value)
             widget.blockSignals(False)
 
+        first_is_note = not isinstance(first, Connection)
         self.traceCheck.blockSignals(True)
-        self.traceCheck.setChecked(first.flag == NoteFlag.trace)
+        self.traceCheck.setChecked(
+            first_is_note and first.flag == NoteFlag.trace
+        )
         self.traceCheck.blockSignals(False)
 
         self.damageCheck.blockSignals(True)
-        self.damageCheck.setChecked(first.flag == NoteFlag.damage)
+        self.damageCheck.setChecked(
+            first_is_note and first.flag == NoteFlag.damage
+        )
         self.damageCheck.blockSignals(False)
 
         self.flickTypeCombo.blockSignals(True)
-        self.flickTypeCombo.setCurrentText(first.flickType.name)
+        self.flickTypeCombo.setCurrentText(
+            (first.flickType if not self._isConnector(first) else FlickType.none).name
+        )
         self.flickTypeCombo.blockSignals(False)
 
-        # ロングノーツ始点/終点タイプ
         firstLongNote = self._containingLongNote(first)
         isHoldStart = (
-            firstLongNote is not None
-            and bool(firstLongNote.steps)
-            and first.id == firstLongNote.steps[0]
+            isinstance(first, Connection)
+            and firstLongNote is not None
+            and bool(firstLongNote.connections)
+            and first is firstLongNote.start
         )
         isHoldEnd = (
-            firstLongNote is not None
-            and bool(firstLongNote.steps)
-            and first.id == firstLongNote.steps[-1]
+            isinstance(first, Connection)
+            and firstLongNote is not None
+            and bool(firstLongNote.connections)
+            and first is firstLongNote.end
         )
         isConnector = self._isConnector(first)
         for combo in (self.holdStartTypeCombo, self.holdEndTypeCombo):
             combo.blockSignals(True)
-            flag = (
-                first.flag
-                if first.flag
-                in (NoteFlag.longNote, NoteFlag.trace, NoteFlag.hidden)
-                else NoteFlag.longNote
+            endpoint_type = (
+                first.endpointType
+                if isinstance(first, Connection) and first.isEndpoint
+                else EndpointType.normal
             )
-            index = combo.findData(flag)
+            index = combo.findData(endpoint_type)
             combo.setCurrentIndex(max(index, 0))
             combo.blockSignals(False)
 
-        # スカイノーツの付与/解除ボタンの有効/無効。
-        # ロングノーツは始点でのみスカイノーツを扱う（終点・中継点に
-        # 別途スカイノーツを付けることはできない）。
-        canEditSky = all(self._canOwnSkyNote(n) for n in selected)
-        anySky = any(self._noteHasSky(n) for n in selected)
-        allSky = all(self._noteHasSky(n) for n in selected)
+        canEditSky = all(self._canOwnSkyNote(item) for item in selected)
+        anySky = any(self._noteHasSky(item) for item in selected)
+        allSky = all(self._noteHasSky(item) for item in selected)
         self.attachSkyButton.setEnabled(canEditSky and not allSky)
         self.detachSkyButton.setEnabled(anySky)
 
-        # knot一覧の更新とボタン制御（スカイノーツ時のみ表示）
         _, skyNote = self.editing.selectedSkyNote()
-        # ロングノーツの終点・中継点ではスカイ関連の設定を一切出さない
         hasSky = skyNote is not None and canEditSky
-        # 「付ける」はスカイノーツ時・スカイを持てないノーツでは非表示
         self.attachSkyButton.setVisible(canEditSky and not hasSky)
-        # 「外す」はスカイを持っているときだけ
         self.detachSkyButton.setVisible(hasSky)
         self.knotLabel.setVisible(hasSky)
         self.knotList.setVisible(hasSky)
@@ -1617,45 +1610,47 @@ class DetailsViewWidget(QWidget):
         self.removeKnotButton.setEnabled(hasSky and len(skyNote.floatings) > 1)
         self.refreshKnotList()
 
-        # ロングノーツが選択されているか確認（steps所属で判定）
-        longNotes = [n for n in selected if self._containingLongNote(n) is not None]
+        longConnections = [
+            item for item in selected if isinstance(item, Connection)
+        ]
         self.holdStartTypeLabel.setVisible(isHoldStart)
         self.holdStartTypeCombo.setVisible(isHoldStart)
         self.holdEndTypeLabel.setVisible(isHoldEnd)
         self.holdEndTypeCombo.setVisible(isHoldEnd)
-        # 始点/終点は専用コンボ、中間点はタイプ設定なし、通常ノーツはチェック
+        isFirstEndpoint = isHoldStart or isHoldEnd
         self.traceCheck.setVisible(
-            not isConnector and not isHoldStart and not isHoldEnd
+            not isConnector and not isFirstEndpoint
         )
         self.damageCheck.setVisible(
-            not isConnector and not isHoldStart and not isHoldEnd
+            not isConnector and not isFirstEndpoint
         )
-        # フリックは始点/終点/通常ノーツのみ（中間点は非対応）
         self.flickTypeLabel.setVisible(not isConnector)
         self.flickTypeCombo.setVisible(not isConnector)
-        showCurve = bool(longNotes) or hasSky
+        showCurve = bool(longConnections) or hasSky
         self.curveTypeLabel.setVisible(showCurve)
         self.curveTypeCombo.setVisible(showCurve)
-        if longNotes:
+        if longConnections:
             self.noteInfoLabel.setText(
-                f"選択中: {len(selected)}ノーツ (ロングノーツ: {len(longNotes)})"
+                f"選択中: {len(selected)}項目 (ロング接続点: {len(longConnections)})"
             )
             self.curveTypeCombo.setEnabled(True)
             self.curveTypeCombo.blockSignals(True)
-            self.curveTypeCombo.setCurrentText(longNotes[0].curveType.name)
+            self.curveTypeCombo.setCurrentText(longConnections[0].curveType.name)
             self.curveTypeCombo.blockSignals(False)
         else:
             self.noteInfoLabel.setText(f"選択中: {len(selected)}ノーツ")
             self.curveTypeCombo.setEnabled(hasSky)
+            self.curveTypeCombo.blockSignals(True)
+            self.curveTypeCombo.setCurrentText(first.curveType.name)
+            self.curveTypeCombo.blockSignals(False)
 
-        # 中間点の種類（コネクター選択時のみ表示）
-        connectors = [n for n in selected if self._isConnector(n)]
+        connectors = [item for item in selected if self._isConnector(item)]
         showStepType = bool(connectors)
         self.stepTypeLabel.setVisible(showStepType)
         self.stepTypeCombo.setVisible(showStepType)
         if connectors:
             self.stepTypeCombo.blockSignals(True)
-            index = self.stepTypeCombo.findData(connectors[0].longNoteStep)
+            index = self.stepTypeCombo.findData(connectors[0].connectorType)
             self.stepTypeCombo.setCurrentIndex(max(index, 0))
             self.stepTypeCombo.blockSignals(False)
 
@@ -1720,7 +1715,7 @@ class DetailsViewWidget(QWidget):
         self.curveTypeCombo.setEnabled(
             enabled
             and any(
-                self._containingLongNote(n) is not None
+                isinstance(n, Connection)
                 or self.editing.skyNoteOf(n) is not None
                 for n in self.editing.selectedNotes
             )

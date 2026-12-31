@@ -32,13 +32,15 @@ from etc.constants import LANE_COUNT, NOTE_HEIGHT, assetPath
 from objects.chart import Chart
 from objects.note import (
     Change,
+    Connection,
+    ConnectorType,
     CurveType,
+    EndpointType,
     FlickType,
     Layer,
-    LongNote,
-    LongNoteStepType,
     Note,
     NoteFlag,
+    SkyAnchorKind,
 )
 from objects.types import FixedInteger
 
@@ -173,6 +175,10 @@ def _timingLayer(chart: Chart) -> Layer | None:
     counts: dict[int, int] = {}
     for note in chart.notes:
         counts[note.layer] = counts.get(note.layer, 0) + 1
+    for longNote in chart.longNotes:
+        counts[longNote.layer] = counts.get(longNote.layer, 0) + len(
+            longNote.connections
+        )
     if not counts:
         return chart.layers[0]
     return max(chart.layers, key=lambda layer: counts.get(layer.id, 0))
@@ -212,6 +218,8 @@ def _measureStep(major: int, minor: int) -> float:
 
 def _chartEndBeat(chart: Chart) -> float:
     beats = [note.beat for note in chart.notes]
+    for longNote in chart.longNotes:
+        beats.extend(connection.beat for connection in longNote.connections)
     beats.extend(
         floating.beat
         for skyNote in chart.skyNotes
@@ -356,29 +364,39 @@ def _segmentsBetween(layout: _Layout, start: float, end: float):
         index += 1
 
 
-def _interp(a: Note, b: Note, beat: float) -> tuple[float, float]:
+def _interp(
+    a: Note | Connection, b: Note | Connection, beat: float
+) -> tuple[float, float]:
     if abs(b.beat - a.beat) <= 1e-9:
         return a.lane, a.width
     t = (beat - a.beat) / (b.beat - a.beat)
     return a.lane + (b.lane - a.lane) * t, a.width + (b.width - a.width) * t
 
 
-def _noteColor(note: Note) -> QColor:
-    if note.flag == NoteFlag.damage:
-        return DAMAGE
-    if note.flickType != FlickType.none:
-        return FLICK
-    if note.flag == NoteFlag.trace:
-        return TRACE
-    if note.flag == NoteFlag.longNote:
+def _itemColor(item: Note | Connection) -> QColor:
+    if isinstance(item, Connection):
+        if item.isConnector:
+            return LONG_CAP
+        if item.endpointType == EndpointType.none:
+            return QColor(HIDDEN)
+        if item.flickType != FlickType.none:
+            return FLICK
+        if item.endpointType == EndpointType.trace:
+            return TRACE
         return LONG_CAP
+    if item.flag == NoteFlag.damage:
+        return DAMAGE
+    if item.flickType != FlickType.none:
+        return FLICK
+    if item.flag == NoteFlag.trace:
+        return TRACE
     return TAP
 
 
 def _drawNoteShape(
     painter: QPainter,
     layout: _Layout,
-    note: Note,
+    note: Note | Connection,
     beat: float | None = None,
     lane: float | None = None,
     width: float | None = None,
@@ -397,8 +415,12 @@ def _drawNoteShape(
     h = max(5.0, layout.laneWidth * 0.58)
     rect = QRectF(point.x(), point.y() - h / 2, w, h)
 
-    color = _noteColor(note)
-    if note.flag == NoteFlag.hidden:
+    isHidden = (
+        isinstance(note, Connection)
+        and note.endpointType == EndpointType.none
+    )
+    color = _itemColor(note)
+    if isHidden:
         color = QColor(HIDDEN)
         painter.setBrush(Qt.BrushStyle.NoBrush)
     else:
@@ -406,7 +428,7 @@ def _drawNoteShape(
     painter.setPen(QPen(QColor("#0b0d12"), 1))
     painter.drawRoundedRect(rect, h / 2, h / 2)
 
-    if note.flickType != FlickType.none:
+    if note.flickType != FlickType.none and not isHidden:
         painter.setPen(Qt.PenStyle.NoPen)
         painter.setBrush(QColor("#111827"))
         center = rect.center()
@@ -438,14 +460,20 @@ def _drawNoteShape(
         painter.drawPolygon(QPolygonF(points))
 
 
-def _noteOpacity(layout: _Layout, note: Note) -> float:
+def _noteOpacity(
+    layout: _Layout,
+    item: Note | Connection,
+    layer_id: int | None = None,
+) -> float:
     """エディタの他レイヤー表示と同じ不透明度。"""
     if layout.activeLayerId is None:
         return 1.0
-    return 1.0 if note.layer == layout.activeLayerId else 0.3
+    if layer_id is None:
+        layer_id = item.layer if isinstance(item, Note) else None
+    return 1.0 if layer_id == layout.activeLayerId else 0.3
 
 
-def _noteRect(layout: _Layout, note: Note) -> QRectF:
+def _noteRect(layout: _Layout, note: Note | Connection) -> QRectF:
     """エディタと同じ寸法のノーツ矩形（テクスチャ貼り付け用）。"""
     measureIndex = _measureIndexAt(layout.starts, note.beat)
     point = layout.point(measureIndex, note.beat, note.lane)
@@ -469,11 +497,22 @@ def _drawPixmapRect(
 
 
 def _skyPixmapForNote(
-    textures: _Textures, note: Note, fallback: QPixmap
+    textures: _Textures, item: Note | Connection, fallback: QPixmap
 ) -> QPixmap:
     """スカイノーツの種類に応じたテクスチャ（エディタと同じ規則）。"""
-    isTrace = note.flag == NoteFlag.trace
-    isFlick = note.flickType != FlickType.none
+    if isinstance(item, Connection):
+        if item.isConnector:
+            isTrace = False
+            isFlick = False
+        else:
+            isTrace = item.endpointType == EndpointType.trace
+            isFlick = (
+                item.endpointType != EndpointType.none
+                and item.flickType != FlickType.none
+            )
+    else:
+        isTrace = item.flag == NoteFlag.trace
+        isFlick = item.flickType != FlickType.none
     if isFlick:
         pixmap = (
             textures.skyFlickTrace if isTrace else textures.skyFlick
@@ -492,12 +531,12 @@ def _skyPixmapForNote(
 
 
 def _longEndpointPixmap(
-    textures: _Textures, note: Note, isSkyLong: bool
+    textures: _Textures, connection: Connection, isSkyLong: bool
 ) -> QPixmap:
     """ロング始点/終点のテクスチャ（エディタと同じ規則）。"""
-    isTrace = note.flag == NoteFlag.trace
-    isHidden = note.flag == NoteFlag.hidden
-    hasFlick = not isHidden and note.flickType != FlickType.none
+    isTrace = connection.endpointType == EndpointType.trace
+    isHidden = connection.endpointType == EndpointType.none
+    hasFlick = not isHidden and connection.flickType != FlickType.none
     if isSkyLong:
         if hasFlick:
             pixmap = (
@@ -622,21 +661,16 @@ def _drawNotes(
     painter: QPainter, layout: _Layout, chart: Chart, textures: _Textures
 ):
     """エディタの drawNotes と同じテクスチャでノーツを描画する。"""
-    skyNoteIds = {skyNote.id for skyNote in chart.skyNotes}
-    longSkyNoteIds: set[int] = set()
-    for longNote in chart.longNotes:
-        if longNote.steps and longNote.steps[0] in skyNoteIds:
-            longSkyNoteIds.update(longNote.steps)
-
-    stepRoles: dict[int, int] = {}
-    for longNote in chart.longNotes:
-        if not longNote.steps:
-            continue
-        stepRoles[longNote.steps[0]] = 1
-        if len(longNote.steps) > 1:
-            stepRoles[longNote.steps[-1]] = 1
-        for stepId in longNote.steps[1:-1]:
-            stepRoles[stepId] = 2
+    skyNormalIds = {
+        skyNote.anchorId
+        for skyNote in chart.skyNotes
+        if skyNote.anchorKind == SkyAnchorKind.note
+    }
+    skyLongIds = {
+        skyNote.anchorId
+        for skyNote in chart.skyNotes
+        if skyNote.anchorKind == SkyAnchorKind.long
+    }
 
     layersById = {layer.id: layer for layer in chart.layers}
     for note in chart.notes:
@@ -644,66 +678,74 @@ def _drawNotes(
         if layer is not None and layer.hidden:
             continue
 
-        role = stepRoles.get(note.id)
-        isConnector = role == 2
-        isLongEndpoint = role == 1
-        isSkyNote = note.id in skyNoteIds
-        hiddenEndpoint = (
-            isLongEndpoint and note.flag == NoteFlag.hidden
-        )
-
+        isSkyNote = note.id in skyNormalIds
         pixmap = _notePixmap(
             textures,
             note,
-            isLongEndpoint,
-            isConnector,
+            False,
+            False,
             isSkyNote,
-            note.id in longSkyNoteIds,
+            False,
         )
         rect = _noteRect(layout, note)
         opacity = _noteOpacity(layout, note)
 
         painter.save()
         painter.setOpacity(opacity)
-
-        if isConnector and note.id not in longSkyNoteIds:
-            if note.longNoteStep == LongNoteStepType.hidden:
-                painter.save()
-                painter.setOpacity(opacity * 0.25)
-                _drawConnectorPixmap(painter, rect, textures, pixmap)
-                painter.restore()
-            else:
-                _drawConnectorPixmap(painter, rect, textures, pixmap)
-        elif hiddenEndpoint:
-            painter.save()
-            painter.setOpacity(opacity * 0.25)
-            if not _drawPixmapRect(painter, rect, pixmap):
-                _drawNoteShape(painter, layout, note)
-            painter.restore()
-        elif not _drawPixmapRect(painter, rect, pixmap):
+        if not _drawPixmapRect(painter, rect, pixmap):
             _drawNoteShape(painter, layout, note)
-
-        if (
-            note.flickType != FlickType.none
-            and note.flag != NoteFlag.damage
-            and not isConnector
-            and not hiddenEndpoint
-        ):
+        if note.flickType != FlickType.none and note.flag != NoteFlag.damage:
             _drawFlickArrow(
                 painter, rect, note.flickType, layout.laneWidth, textures
             )
-
         painter.restore()
 
-
-def _sortedSteps(longNote: LongNote, notesById: dict[int, Note]) -> list[Note]:
-    steps = [
-        notesById[stepId]
-        for stepId in longNote.steps
-        if stepId in notesById
-    ]
-    steps.sort(key=lambda note: (note.beat, note.id))
-    return steps
+    for longNote in chart.longNotes:
+        layer = layersById.get(longNote.layer)
+        if layer is not None and layer.hidden:
+            continue
+        isSkyLong = longNote.id in skyLongIds
+        for connection in longNote.connections:
+            rect = _noteRect(layout, connection)
+            opacity = _noteOpacity(layout, connection, longNote.layer)
+            painter.save()
+            painter.setOpacity(opacity)
+            if connection.isConnector:
+                pixmap = (
+                    textures.connector
+                    if not textures.connector.isNull()
+                    else textures.long
+                )
+                if connection.connectorType == ConnectorType.invisible:
+                    painter.save()
+                    painter.setOpacity(opacity * 0.25)
+                    _drawConnectorPixmap(painter, rect, textures, pixmap)
+                    painter.restore()
+                else:
+                    _drawConnectorPixmap(painter, rect, textures, pixmap)
+            else:
+                pixmap = _longEndpointPixmap(textures, connection, isSkyLong)
+                hiddenEndpoint = connection.endpointType == EndpointType.none
+                if hiddenEndpoint:
+                    painter.save()
+                    painter.setOpacity(opacity * 0.25)
+                    if not _drawPixmapRect(painter, rect, pixmap):
+                        _drawNoteShape(painter, layout, connection)
+                    painter.restore()
+                elif not _drawPixmapRect(painter, rect, pixmap):
+                    _drawNoteShape(painter, layout, connection)
+                if (
+                    connection.flickType != FlickType.none
+                    and not hiddenEndpoint
+                ):
+                    _drawFlickArrow(
+                        painter,
+                        rect,
+                        connection.flickType,
+                        layout.laneWidth,
+                        textures,
+                    )
+            painter.restore()
 
 
 def _easeFunction(curveType: CurveType):
@@ -841,37 +883,30 @@ def _drawLongBodies(
     painter: QPainter,
     layout: _Layout,
     chart: Chart,
-    notesById: dict[int, Note],
     textures: _Textures,
 ):
     """エディタと同じロングノーツテクスチャを貼る。"""
-    skyNoteIds = {skyNote.id for skyNote in chart.skyNotes}
+    skyLongIds = {
+        skyNote.anchorId
+        for skyNote in chart.skyNotes
+        if skyNote.anchorKind == SkyAnchorKind.long
+    }
     layersById = {layer.id: layer for layer in chart.layers}
     for longNote in chart.longNotes:
-        steps = _sortedSteps(longNote, notesById)
-        if len(steps) < 2:
+        effective = longNote.effectiveConnections()
+        if len(effective) < 2:
             continue
-        layer = layersById.get(steps[0].layer)
+        layer = layersById.get(longNote.layer)
         if layer is not None and layer.hidden:
             continue
 
-        last = len(steps) - 1
-        effective = [
-            note
-            for index, note in enumerate(steps)
-            if note.longNoteStep != LongNoteStepType.skip
-            or index in (0, last)
-        ]
-        if len(effective) < 2:
-            continue
-
         pixmap = textures.long
-        if steps[0].id in skyNoteIds:
+        if longNote.id in skyLongIds:
             pixmap = _skyPixmapForNote(
                 textures, effective[0], fallback=textures.long
             )
 
-        opacity = _noteOpacity(layout, steps[0]) * 0.5
+        opacity = _noteOpacity(layout, effective[0], longNote.layer) * 0.5
         painter.save()
         painter.setOpacity(opacity)
         painter.setRenderHint(QPainter.RenderHint.SmoothPixmapTransform, True)
@@ -1010,7 +1045,9 @@ def _drawHeader(
         title,
     )
 
-    notes = len(chart.notes)
+    notes = len(chart.notes) + sum(
+        len(longNote.connections) for longNote in chart.longNotes
+    )
     longNotes = len(chart.longNotes)
     skyNotes = len(chart.skyNotes)
     measures = len(layout.measures)
@@ -1100,10 +1137,9 @@ def renderChartImage(
         _drawHeader(painter, layout, chart, textures)
         _drawCells(painter, layout)
 
-        notesById = {note.id: note for note in chart.notes}
         # エディタと同じ順序: ノーツ → ロング本体
         _drawNotes(painter, layout, chart, textures)
-        _drawLongBodies(painter, layout, chart, notesById, textures)
+        _drawLongBodies(painter, layout, chart, textures)
     finally:
         painter.end()
     return image

@@ -1262,7 +1262,9 @@ class MainWindow(QMainWindow):
         self.copyAction.setEnabled(hasSel)
         self.deleteAction.setEnabled(hasSel)
         self.pasteAction.setEnabled(hasClip and pasteable)
-        self.selectAllAction.setEnabled(bool(cv.editing.chart.notes))
+        self.selectAllAction.setEnabled(
+            bool(cv.editing.chart.notes or cv.editing.chart.longNotes)
+        )
         # Undo/Redoは履歴の有無で有効化（空popを防ぐ）
         if hasattr(self, "undoAction"):
             self.undoAction.setEnabled(cv.editing.canUndo())

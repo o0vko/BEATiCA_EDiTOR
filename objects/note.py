@@ -1,6 +1,6 @@
 import enum
 import struct
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 
 from objects.types import FixedInteger
 
@@ -9,10 +9,6 @@ class NoteFlag(enum.Enum):
     none = 0
     trace = 1
     damage = 2
-    longNote = 3
-    # ロングノーツの始点/終点タイプ「なし」用。
-    # MMWの NoteFlag::Hidden 相当（始点/終点キャップを描かない）。
-    hidden = 4
 
 
 class FlickType(enum.Enum):
@@ -36,17 +32,40 @@ class CurveType(enum.Enum):
 SKY_CURVE_AUTO_VALUE = 5
 
 
-class LongNoteStepType(enum.Enum):
-    """ロングノーツの中間点（コネクター）の種類（MMWのEditHoldStepType相当）。
+class ConnectionRole(enum.Enum):
+    """ロングノーツ接続点の役割。"""
 
-    normal: 通常（本体を描画）
-    hidden: 不可視（この中間点から次への本体を描画しない）
-    skip:   無視（この中間点を無視して前後の中間点を繋ぐ）
+    start = 0
+    connector = 1
+    end = 2
+
+
+class EndpointType(enum.Enum):
+    """ロング始点/終点の判定・表示タイプ。"""
+
+    normal = 0
+    trace = 1
+    none = 2
+
+
+class ConnectorType(enum.Enum):
+    """ロング中間点（コネクター）の種類。
+
+    normal: 通常の可視中継点（形状・曲線に影響）
+    invisible: 不可視の中継点（形状・曲線には影響するが点/判定なし）
+    ignored: 無視する中継点（形状・曲線から除外し前後を直接つなぐ）
     """
 
     normal = 0
-    hidden = 1
-    skip = 2
+    invisible = 1
+    ignored = 2
+
+
+class SkyAnchorKind(enum.Enum):
+    """スカイノーツのアンカー種別。"""
+
+    note = 0
+    long = 1
 
 
 @dataclass(kw_only=True)
@@ -85,15 +104,95 @@ class Layer:
 
 
 @dataclass(kw_only=True)
+class Connection:
+    """ロングノーツが所有する接続点（始点・中間点・終点）。"""
+
+    role: ConnectionRole
+    beat: float
+    lane: float
+    width: float
+    curveType: CurveType = CurveType.linear
+    # start / end のみ意味を持つ
+    endpointType: EndpointType = EndpointType.normal
+    # connector のみ意味を持つ
+    connectorType: ConnectorType = ConnectorType.normal
+    # start / end のみ意味を持つ（connector は常に none）
+    flickType: FlickType = FlickType.none
+    # エディタ実行時のみ使う一意ID（ファイルには保存しない。通常ノーツIDと衝突しない負数）
+    id: int = field(default=0, compare=False)
+
+    @property
+    def isStart(self) -> bool:
+        return self.role == ConnectionRole.start
+
+    @property
+    def isEnd(self) -> bool:
+        return self.role == ConnectionRole.end
+
+    @property
+    def isEndpoint(self) -> bool:
+        return self.role in (ConnectionRole.start, ConnectionRole.end)
+
+    @property
+    def isConnector(self) -> bool:
+        return self.role == ConnectionRole.connector
+
+    @property
+    def subtypeValue(self) -> int:
+        if self.role == ConnectionRole.connector:
+            return self.connectorType.value
+        return self.endpointType.value
+
+    def toBytes(self) -> bytes:
+        flick = self.flickType.value if self.isEndpoint else 0
+        return struct.pack(
+            "<fffBBBB",
+            self.beat,
+            self.lane,
+            self.width,
+            self.curveType.value,
+            self.role.value,
+            self.subtypeValue,
+            flick,
+        )
+
+
+@dataclass(kw_only=True)
 class LongNote:
     id: int
-    steps: list[int]  # 途中のノーツID（開始・終了ノーツも含む全てのノーツID）
+    # ロングノーツ内は同一レイヤー
+    layer: int
+    connections: list[Connection]
+
+    @property
+    def start(self) -> Connection:
+        return self.connections[0]
+
+    @property
+    def end(self) -> Connection:
+        return self.connections[-1]
+
+    @property
+    def connectors(self) -> list[Connection]:
+        return self.connections[1:-1]
+
+    def effectiveConnections(self) -> list[Connection]:
+        """形状計算で使う接続点。ignored の中間点は除外し、前後を直接つなぐ。"""
+        result: list[Connection] = []
+        for index, connection in enumerate(self.connections):
+            if (
+                connection.isConnector
+                and connection.connectorType == ConnectorType.ignored
+            ):
+                continue
+            result.append(connection)
+        return result
 
     def toBytes(self) -> list[bytes]:
         return [
-            self.id.to_bytes(2, "little"),
-            len(self.steps).to_bytes(2, "little"),
-        ] + [step.to_bytes(2, "little") for step in self.steps]
+            struct.pack("<HHH", self.id, self.layer, len(self.connections)),
+            *[connection.toBytes() for connection in self.connections],
+        ]
 
 
 @dataclass(kw_only=True)
@@ -101,7 +200,7 @@ class SkyNoteFloating:
     beat: float
     lane: float
     positionY: float  # 浮動位置のY座標（5.0でちょうど1）
-    # この点から次の点までの補間に使う曲線（lane と positionY で独立に指定）。
+    # この点から次の点までの補間曲線（lane と positionY で独立に指定）。
     # None は「自動」= ノーツ側の curveType に追従（旧データ互換）。
     laneCurveType: CurveType | None = None
     positionYCurveType: CurveType | None = None
@@ -127,13 +226,22 @@ class SkyNoteFloating:
 
 @dataclass(kw_only=True)
 class SkyNote:
-    id: int
-    floatings: list[SkyNoteFloating]  # x5
+    anchorKind: SkyAnchorKind
+    anchorId: int
+    floatings: list[SkyNoteFloating]
+
+    @property
+    def anchorKey(self) -> tuple[SkyAnchorKind, int]:
+        return (self.anchorKind, self.anchorId)
 
     def toBytes(self) -> list[bytes]:
         return [
-            self.id.to_bytes(2, "little"),
-            len(self.floatings).to_bytes(2, "little"),
+            struct.pack(
+                "<BHH",
+                self.anchorKind.value,
+                self.anchorId,
+                len(self.floatings),
+            ),
             *[data for floating in self.floatings for data in floating.toBytes()],
         ]
 
@@ -148,18 +256,36 @@ class Note:
     flickType: FlickType
     flag: NoteFlag
     layer: int
-    # ロングノーツの中間点のみ意味を持つ（通常/不可視/無視）
-    longNoteStep: LongNoteStepType = LongNoteStepType.normal
 
-    def toBytes(self) -> list[bytes]:
-        return [
-            self.id.to_bytes(2, "little"),
-            struct.pack("<f", self.beat),
-            struct.pack("<f", self.lane),
-            struct.pack("<f", self.width),
-            self.curveType.value.to_bytes(1, "little"),
-            self.flickType.value.to_bytes(1, "little"),
-            self.flag.value.to_bytes(1, "little"),
-            self.layer.to_bytes(2, "little"),
-            self.longNoteStep.value.to_bytes(1, "little"),
-        ]
+    def toBytes(self) -> bytes:
+        return struct.pack(
+            "<HfffBBBH",
+            self.id,
+            self.beat,
+            self.lane,
+            self.width,
+            self.curveType.value,
+            self.flickType.value,
+            self.flag.value,
+            self.layer,
+        )
+
+
+__all__ = [
+    "SKY_CURVE_AUTO_VALUE",
+    "Change",
+    "Connection",
+    "ConnectionRole",
+    "ConnectorType",
+    "CurveType",
+    "EndpointType",
+    "FixedInteger",
+    "FlickType",
+    "Layer",
+    "LongNote",
+    "Note",
+    "NoteFlag",
+    "SkyAnchorKind",
+    "SkyNote",
+    "SkyNoteFloating",
+]

@@ -6,11 +6,14 @@ from dataclasses import dataclass, field
 
 from objects.chart import Chart, Difficulty
 from objects.note import (
+    Connection,
+    ConnectorType,
+    EndpointType,
     FlickType,
     LongNote,
-    LongNoteStepType,
     Note,
     NoteFlag,
+    SkyAnchorKind,
 )
 
 # 同一拍の判定に使う許容誤差。ゲーム内の最小刻みより十分小さく、
@@ -46,11 +49,11 @@ class OverlapIssue:
     """同じ拍で重なっているノーツ（診断用）。"""
 
     beat: float
-    noteA: int
+    labelA: str
     laneA: float
     widthA: float
     tappableA: bool
-    noteB: int
+    labelB: str
     laneB: float
     widthB: float
     tappableB: bool
@@ -96,51 +99,33 @@ def _bpm_at(chart: Chart, layer_id: int, beat: float) -> float:
     return bpm
 
 
-def _validLongNotes(chart: Chart):
-    """2ステップ以上あるロングノーツと、その重複除去済みステップを返す。"""
-    notesById = {note.id: note for note in chart.notes}
-    result = []
-    for longNote in chart.longNotes:
-        seen: set[int] = set()
-        steps = []
-        for stepId in longNote.steps:
-            if stepId in seen or stepId not in notesById:
-                continue
-            seen.add(stepId)
-            steps.append(stepId)
-        if len(steps) >= 2:
-            result.append((longNote, steps))
-    return result
+def _validLongNotes(chart: Chart) -> list[LongNote]:
+    """2接点以上あるロングノーツを返す。"""
+    return [
+        longNote
+        for longNote in chart.longNotes
+        if len(longNote.connections) >= 2
+    ]
 
 
-def _longNoteCombo(
-    chart: Chart,
-    notesById: dict[int, Note],
-    steps: list[int],
-) -> int:
-    """ロングノーツ1本分のコンボ数。
-
-    始点/終点が「なし」(hidden)でなければ+1、中間点も「不可視」
-    (hidden)でなければ+1。さらに長さ8分音符（BPM>=240なら4分音符）
-    1個分ごとに+1（1個未満でも+1）。
-    """
-    stepNotes = sorted((notesById[stepId] for stepId in steps), key=lambda n: n.beat)
-    start = stepNotes[0]
-    end = stepNotes[-1]
+def _longNoteCombo(chart: Chart, longNote: LongNote) -> int:
+    """ロングノーツ1本分のコンボ数。"""
+    start = longNote.start
+    end = longNote.end
 
     combo = 0
-    if start.flag != NoteFlag.hidden:
+    if start.endpointType != EndpointType.none:
         combo += 1
-    for middle in stepNotes[1:-1]:
-        if middle.longNoteStep != LongNoteStepType.hidden:
+    for connector in longNote.connectors:
+        if connector.connectorType == ConnectorType.normal:
             combo += 1
-    if end.flag != NoteFlag.hidden:
+    if end.endpointType != EndpointType.none:
         combo += 1
 
     lengthBeats = max(0.0, end.beat - start.beat)
 
     # BPM >= 240 の曲は4分音符、それ以外は8分音符を1単位にする（半減処理）
-    bpm = _bpm_at(chart, start.layer, start.beat)
+    bpm = _bpm_at(chart, longNote.layer, start.beat)
     unitBeats = 1.0 if bpm >= 240.0 else 0.5
 
     # 1単位未満でも+1。端数は切り捨て（8分音符1個分ごとに+1）。
@@ -149,13 +134,15 @@ def _longNoteCombo(
     return combo
 
 
-def _noteRange(note: Note) -> tuple[float, float]:
+def _noteRange(item: Note | Connection) -> tuple[float, float]:
     """ノーツの描画・判定に使う横方向の範囲（lane, lane+width）を返す。"""
-    width = max(1.0, note.width)
-    return note.lane, note.lane + width
+    width = max(1.0, item.width)
+    return item.lane, item.lane + width
 
 
-def _rangesOverlap(first: Note, second: Note) -> bool:
+def _rangesOverlap(
+    first: Note | Connection, second: Note | Connection
+) -> bool:
     firstLeft, firstRight = _noteRange(first)
     secondLeft, secondRight = _noteRange(second)
     return (
@@ -164,59 +151,76 @@ def _rangesOverlap(first: Note, second: Note) -> bool:
     )
 
 
-def _isTappable(note: Note) -> bool:
-    """タップ判定を持つノーツかどうか。
-
-    ロング始点/終点タイプ「なし」(hidden) とダメージノーツは
-    タップ判定を持たない。トレースは重なり診断の対象外。
-    """
-    return note.flag not in (NoteFlag.hidden, NoteFlag.damage)
+def _isTappable(item: Note | Connection) -> bool:
+    """タップ判定を持つノーツかどうか。"""
+    if isinstance(item, Connection):
+        return item.endpointType != EndpointType.none
+    return item.flag != NoteFlag.damage
 
 
-def _overlapNoteType(note: Note) -> str:
+def _overlapNoteType(item: Note | Connection) -> str:
     """重なり警告の「同じタイプ」判定に使うノーツ種別。"""
-    if note.flag == NoteFlag.damage:
-        return "damage"
-    if note.flag == NoteFlag.hidden:
-        return "hidden"
-    if note.flickType != FlickType.none:
-        return "flick"
-    if note.flag == NoteFlag.longNote:
+    if isinstance(item, Connection):
+        if item.endpointType == EndpointType.none:
+            return "hidden"
+        if item.flickType != FlickType.none:
+            return "flick"
         return "long"
+    if item.flag == NoteFlag.damage:
+        return "damage"
+    if item.flickType != FlickType.none:
+        return "flick"
+    if item.flag == NoteFlag.trace:
+        return "trace"
     return "tap"
 
 
-def _skyAssociatedNoteIds(chart: Chart, longNotes) -> set[int]:
-    """スカイノーツに紐づくノーツ（ロングノーツは全ステップ）の ID。"""
-    skyIds = {sky.id for sky in chart.skyNotes}
-    result = set(skyIds)
-    for _longNote, steps in longNotes:
-        if steps and any(stepId in skyIds for stepId in steps):
-            result.update(steps)
-    return result
+def _overlapNoteLabel(item: Note | Connection) -> str:
+    """重なり警告に表示するノーツ名を返す。"""
+    if isinstance(item, Connection):
+        if item.endpointType == EndpointType.none:
+            return "ロング端点（判定なし）"
+        if item.flickType != FlickType.none:
+            return "フリック"
+        return "ロング端点"
+    if item.flag == NoteFlag.damage:
+        return "ダメージノーツ"
+    if item.flickType != FlickType.none:
+        return "フリック"
+    if item.flag == NoteFlag.trace:
+        return "トレース"
+    return "タップ"
 
 
-def _detectOverlaps(chart: Chart, longNotes) -> list[OverlapIssue]:
-    """同一拍で横方向に重なっている通常ノーツを検出する。
+def _detectOverlaps(
+    chart: Chart, longNotes: list[LongNote]
+) -> list[OverlapIssue]:
+    """同一拍で横方向に重なっている通常ノーツ・ロング端点を検出する。"""
+    skyNormalIds = {
+        skyNote.anchorId
+        for skyNote in chart.skyNotes
+        if skyNote.anchorKind == SkyAnchorKind.note
+    }
+    skyLongIds = {
+        skyNote.anchorId
+        for skyNote in chart.skyNotes
+        if skyNote.anchorKind == SkyAnchorKind.long
+    }
 
-    トレースとロングノーツの台形部分（中間点）、およびスカイノーツに
-    紐づくノーツは対象外（スカイは別判定）。次のいずれかなら警告対象。
-    - 重なっているノーツのうち1つ以上がタップ不可
-    - 同じタイプ（タップ/フリック/ダメージ/ロング端点）同士の重なり
-    """
-    connectorIds: set[int] = set()
-    for _longNote, steps in longNotes:
-        connectorIds.update(steps[1:-1])
-    skyNoteIds = _skyAssociatedNoteIds(chart, longNotes)
+    candidates: list[Note | Connection] = []
+    for note in chart.notes:
+        if note.flag == NoteFlag.trace or note.id in skyNormalIds:
+            continue
+        candidates.append(note)
+    for longNote in longNotes:
+        if longNote.id in skyLongIds:
+            continue
+        for connection in (longNote.start, longNote.end):
+            if connection.endpointType == EndpointType.trace:
+                continue
+            candidates.append(connection)
 
-    candidates = [
-        note
-        for note in chart.notes
-        if note.id not in connectorIds
-        and note.id not in skyNoteIds
-        and note.flag != NoteFlag.trace
-    ]
-    candidates.sort(key=lambda note: (note.beat, note.lane, note.id))
+    candidates.sort(key=lambda item: (item.beat, item.lane))
 
     issues: list[OverlapIssue] = []
     for index, first in enumerate(candidates):
@@ -225,7 +229,9 @@ def _detectOverlaps(chart: Chart, longNotes) -> list[OverlapIssue]:
                 break
             if abs(second.beat - first.beat) > _BEAT_EPSILON:
                 continue
-            if first.id == second.id or not _rangesOverlap(first, second):
+            if first is second:
+                continue
+            if not _rangesOverlap(first, second):
                 continue
 
             tappableFirst = _isTappable(first)
@@ -237,11 +243,11 @@ def _detectOverlaps(chart: Chart, longNotes) -> list[OverlapIssue]:
             issues.append(
                 OverlapIssue(
                     beat=first.beat,
-                    noteA=first.id,
+                    labelA=_overlapNoteLabel(first),
                     laneA=first.lane,
                     widthA=max(1.0, first.width),
                     tappableA=tappableFirst,
-                    noteB=second.id,
+                    labelB=_overlapNoteLabel(second),
                     laneB=second.lane,
                     widthB=max(1.0, second.width),
                     tappableB=tappableSecond,
@@ -259,8 +265,8 @@ def _detectOverlaps(chart: Chart, longNotes) -> list[OverlapIssue]:
 
 
 def _isTouchNote(note: Note) -> bool:
-    """同時タッチ数に数えるノーツかどうか。"""
-    return note.flag not in (NoteFlag.trace, NoteFlag.damage, NoteFlag.hidden)
+    """同時タッチ数に数える通常ノーツかどうか。"""
+    return note.flag not in (NoteFlag.trace, NoteFlag.damage)
 
 
 def _beatGroups(beats: list[float]) -> list[float]:
@@ -274,48 +280,41 @@ def _beatGroups(beats: list[float]) -> list[float]:
 
 
 def _longNoteBeatRanges(
-    longNotes, notesById: dict[int, Note]
+    longNotes: list[LongNote],
 ) -> list[tuple[float, float]]:
     ranges: list[tuple[float, float]] = []
-    for _longNote, steps in longNotes:
-        stepNotes = [
-            notesById[stepId] for stepId in steps if stepId in notesById
-        ]
-        if len(stepNotes) < 2:
+    for longNote in longNotes:
+        if len(longNote.connections) < 2:
             continue
-        ranges.append(
-            (
-                min(note.beat for note in stepNotes),
-                max(note.beat for note in stepNotes),
-            )
-        )
+        if longNote.start.endpointType == EndpointType.none and (
+            longNote.end.endpointType == EndpointType.none
+        ):
+            continue
+        ranges.append((longNote.start.beat, longNote.end.beat))
     return ranges
 
 
 def _detectTouchLimit(
     chart: Chart,
-    longNotes,
-    notesById: dict[int, Note],
-    longStepIds: set[int],
+    longNotes: list[LongNote],
     maxTouches: int,
 ) -> list[RegulationIssue]:
-    """同時タッチ数が難易度の上限を超えていないか調べる。
-
-    タップ/フリック/ロングノーツを 1 点として数える。トレース・
-    ダメージ・判定なし端点は数えない。ロングノーツは押している間
-    ずっと 1 点として扱う。
-    """
+    """同時タッチ数が難易度の上限を超えていないか調べる。"""
     issues: list[RegulationIssue] = []
     regularBeats = sorted(
-        note.beat
-        for note in chart.notes
-        if note.id not in longStepIds and _isTouchNote(note)
+        note.beat for note in chart.notes if _isTouchNote(note)
     )
-    ranges = _longNoteBeatRanges(longNotes, notesById)
+    ranges = _longNoteBeatRanges(longNotes)
     starts = sorted(start for start, _end in ranges)
     ends = sorted(end for _start, end in ranges)
 
-    for beat in _beatGroups([note.beat for note in chart.notes]):
+    allBeats = [note.beat for note in chart.notes]
+    for longNote in longNotes:
+        allBeats.extend(
+            connection.beat for connection in longNote.connections
+        )
+
+    for beat in _beatGroups(allBeats):
         activeHolds = bisect.bisect_right(
             starts, beat + _BEAT_EPSILON
         ) - bisect.bisect_left(ends, beat - _BEAT_EPSILON)
@@ -357,14 +356,10 @@ def _rapidTapIssue(run: list[Note]) -> RegulationIssue:
     )
 
 
-def _detectRapidTaps(
-    chart: Chart, longStepIds: set[int]
-) -> list[RegulationIssue]:
+def _detectRapidTaps(chart: Chart) -> list[RegulationIssue]:
     """NORMAL の同一レーン連打が短すぎないか調べる。"""
     notes = [
-        note
-        for note in chart.notes
-        if note.id not in longStepIds and note.flag == NoteFlag.none
+        note for note in chart.notes if note.flag == NoteFlag.none
     ]
     notes.sort(key=lambda note: (note.lane, note.beat, note.id))
 
@@ -418,74 +413,80 @@ def _skyKnotOverlapBeat(first, second) -> float | None:
 
 def _detectSkyRegulationIssues(
     chart: Chart,
-    notesById: dict[int, Note],
 ) -> list[RegulationIssue]:
     """スカイノーツの厳格なレギュレーションを調べる。"""
     issues: list[RegulationIssue] = []
-    skyIdCounts: dict[int, int] = {}
-    for skyNote in chart.skyNotes:
-        skyIdCounts[skyNote.id] = skyIdCounts.get(skyNote.id, 0) + 1
+    notesById = {note.id: note for note in chart.notes}
+    longNotesById = {longNote.id: longNote for longNote in chart.longNotes}
 
-    longNoteByStep: dict[int, LongNote] = {}
-    for longNote in chart.longNotes:
-        for stepId in longNote.steps:
-            longNoteByStep[stepId] = longNote
+    skyKeyCounts: dict[tuple[SkyAnchorKind, int], int] = {}
+    for skyNote in chart.skyNotes:
+        key = skyNote.anchorKey
+        skyKeyCounts[key] = skyKeyCounts.get(key, 0) + 1
 
     checkRange = chart.difficultyType in _SKY_RANGE_CHECK_DIFFICULTIES
-    reportedDuplicateIds: set[int] = set()
+    reportedDuplicateKeys: set[tuple[SkyAnchorKind, int]] = set()
 
     for skyNote in chart.skyNotes:
         beat = _skyFirstBeat(skyNote)
-        anchor = notesById.get(skyNote.id)
-        longNote = longNoteByStep.get(skyNote.id)
+        key = skyNote.anchorKey
 
-        if skyIdCounts[skyNote.id] > 1 and skyNote.id not in reportedDuplicateIds:
-            reportedDuplicateIds.add(skyNote.id)
+        if skyKeyCounts[key] > 1 and key not in reportedDuplicateKeys:
+            reportedDuplicateKeys.add(key)
             issues.append(
                 RegulationIssue(
                     kind="sky_id",
                     beat=beat,
                     message=(
-                        f"拍 {beat:.3f}: スカイノーツIDが重複しています"
-                        f"（id={skyNote.id}）"
+                        f"拍 {beat:.3f}: スカイノーツのアンカーが"
+                        f"重複しています（{skyNote.anchorKind.name} "
+                        f"id={skyNote.anchorId}）"
                     ),
                 )
             )
 
-        if anchor is None:
+        anchorNote = (
+            notesById.get(skyNote.anchorId)
+            if skyNote.anchorKind == SkyAnchorKind.note
+            else None
+        )
+        anchorLong = (
+            longNotesById.get(skyNote.anchorId)
+            if skyNote.anchorKind == SkyAnchorKind.long
+            else None
+        )
+        anchorExists = (
+            anchorNote is not None
+            if skyNote.anchorKind == SkyAnchorKind.note
+            else anchorLong is not None
+        )
+
+        if not anchorExists:
             issues.append(
                 RegulationIssue(
                     kind="sky_anchor",
                     beat=beat,
                     message=(
-                        f"拍 {beat:.3f}: スカイノーツのアンカーノーツが"
-                        f"見つかりません（id={skyNote.id}）"
+                        f"拍 {beat:.3f}: スカイノーツのアンカーが"
+                        f"見つかりません（{skyNote.anchorKind.name} "
+                        f"id={skyNote.anchorId}）"
                     ),
                 )
             )
-        else:
-            if anchor.flag == NoteFlag.hidden:
-                issues.append(
-                    RegulationIssue(
-                        kind="sky_anchor",
-                        beat=beat,
-                        message=(
-                            f"拍 {beat:.3f}: 判定なしのロング端点に"
-                            "スカイノーツが付いています"
-                        ),
-                    )
+        elif (
+            anchorLong is not None
+            and anchorLong.start.endpointType == EndpointType.none
+        ):
+            issues.append(
+                RegulationIssue(
+                    kind="sky_anchor",
+                    beat=beat,
+                    message=(
+                        f"拍 {beat:.3f}: 判定なしのロング端点に"
+                        "スカイノーツが付いています"
+                    ),
                 )
-            if longNote is not None and skyNote.id != longNote.steps[0]:
-                issues.append(
-                    RegulationIssue(
-                        kind="sky_anchor",
-                        beat=beat,
-                        message=(
-                            f"拍 {beat:.3f}: ロングノーツの終点/中間点に"
-                            "スカイノーツが付いています"
-                        ),
-                    )
-                )
+            )
 
         beats = [floating.beat for floating in skyNote.floatings]
         if not beats:
@@ -551,19 +552,11 @@ def _detectSkyRegulationIssues(
                     )
                     break
 
-            if anchor is not None:
-                if longNote is not None:
-                    stepNotes = [
-                        notesById[stepId]
-                        for stepId in longNote.steps
-                        if stepId in notesById
-                    ]
-                    endBeat = max(
-                        (note.beat for note in stepNotes),
-                        default=anchor.beat,
-                    )
+            if anchorExists:
+                if anchorLong is not None:
+                    endBeat = anchorLong.end.beat
                 else:
-                    endBeat = anchor.beat
+                    endBeat = anchorNote.beat
                 endBeat = max(0.0, endBeat)
                 for index, floating in enumerate(skyNote.floatings):
                     if (
@@ -584,13 +577,19 @@ def _detectSkyRegulationIssues(
                         break
 
     for index, first in enumerate(chart.skyNotes):
-        firstLong = longNoteByStep.get(first.id)
+        firstActiveLong = (
+            first.anchorKind == SkyAnchorKind.long
+            and first.anchorId in longNotesById
+        )
         for second in chart.skyNotes[index + 1 :]:
-            if first.id == second.id:
+            if first.anchorKey == second.anchorKey:
                 continue
-            secondLong = longNoteByStep.get(second.id)
+            secondActiveLong = (
+                second.anchorKind == SkyAnchorKind.long
+                and second.anchorId in longNotesById
+            )
             # 両方がロングノーツなら、スカイ同士の重なりを許容する
-            if firstLong is not None and secondLong is not None:
+            if firstActiveLong and secondActiveLong:
                 continue
             overlapBeat = _skyKnotOverlapBeat(first, second)
             if overlapBeat is not None:
@@ -609,55 +608,39 @@ def _detectSkyRegulationIssues(
 
 
 def _detectRegulationIssues(
-    chart: Chart, longNotes
+    chart: Chart, longNotes: list[LongNote]
 ) -> list[RegulationIssue]:
     if chart.difficultyType == Difficulty.LUNAR:
         return []
 
-    notesById = {note.id: note for note in chart.notes}
-    longStepIds: set[int] = set()
-    for _longNote, steps in longNotes:
-        longStepIds.update(steps)
-
     issues: list[RegulationIssue] = []
     maxTouches = _MAX_TOUCHES_BY_DIFFICULTY.get(chart.difficultyType)
     if maxTouches is not None:
-        issues.extend(
-            _detectTouchLimit(
-                chart, longNotes, notesById, longStepIds, maxTouches
-            )
-        )
+        issues.extend(_detectTouchLimit(chart, longNotes, maxTouches))
     if chart.difficultyType == Difficulty.NORMAL:
-        issues.extend(_detectRapidTaps(chart, longStepIds))
-    issues.extend(_detectSkyRegulationIssues(chart, notesById))
+        issues.extend(_detectRapidTaps(chart))
+    issues.extend(_detectSkyRegulationIssues(chart))
     issues.sort(key=lambda issue: issue.beat)
     return issues
 
 
-
 def calculateStatistics(chart: Chart) -> ChartStats:
     stats = ChartStats()
-    notesById = {note.id: note for note in chart.notes}
-
     longNotes = _validLongNotes(chart)
-    longStepIds: set[int] = set()
-    for _longNote, steps in longNotes:
-        longStepIds.update(steps)
-        # 不可視の中間点は統計・コンボの対象外
-        stats.connectors += sum(
-            1
-            for stepId in steps[1:-1]
-            if notesById[stepId].longNoteStep != LongNoteStepType.hidden
-        )
 
+    stats.connectors = sum(
+        1
+        for longNote in longNotes
+        for connector in longNote.connectors
+        if connector.connectorType == ConnectorType.normal
+    )
     stats.holds = len(longNotes)
     stats.skies = len(chart.skyNotes)
-    stats.total = len(chart.notes)
+    stats.total = len(chart.notes) + sum(
+        len(longNote.connections) for longNote in longNotes
+    )
 
     for note in chart.notes:
-        if note.id in longStepIds:
-            continue
-
         if note.flag == NoteFlag.damage:
             stats.damages += 1
         elif note.flag == NoteFlag.trace:
@@ -670,13 +653,9 @@ def calculateStatistics(chart: Chart) -> ChartStats:
         else:
             stats.taps += 1
 
-    # 通常ノーツは1個+1。ダメージノーツも触れなければコンボに入るため+1。
-    # ロングノーツは始点/中間点/終点と長さ分を加算する。
-    stats.combo = sum(
-        1 for note in chart.notes if note.id not in longStepIds
-    )
-    for _longNote, steps in longNotes:
-        stats.combo += _longNoteCombo(chart, notesById, steps)
+    stats.combo = len(chart.notes)
+    for longNote in longNotes:
+        stats.combo += _longNoteCombo(chart, longNote)
 
     stats.overlaps = _detectOverlaps(chart, longNotes)
     stats.regulation_issues = _detectRegulationIssues(chart, longNotes)
